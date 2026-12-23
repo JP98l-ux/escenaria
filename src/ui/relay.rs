@@ -10,7 +10,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -281,8 +281,19 @@ impl RelayPanel {
         let configured = self.main.read(cx).config.relay.is_configured();
         let ready = matches!(self.status, Status::Ready(_));
         let [host, user, key, ..] = &self.inputs;
+        let guide = tr("docs/RELAY-ORACLE.md", "docs/RELAY.md");
         v_flex()
             .gap_2()
+            .child(
+                h_flex().child(
+                    Button::new("relay-guide")
+                        .link()
+                        .xsmall()
+                        .icon(IconName::ExternalLink)
+                        .label(tr("¿No tienes servidor? Aprende a crearlo", "No server yet? Learn how to set one up"))
+                        .on_click(move |_, _, cx| cx.open_url(&super::about::repo_file_url(guide))),
+                ),
+            )
             .child(h_flex().gap_2().child(div().flex_1().child(Input::new(host).small())).child(div().w(px(180.)).child(Input::new(user).small())))
             .child(Input::new(key).small())
             .child(

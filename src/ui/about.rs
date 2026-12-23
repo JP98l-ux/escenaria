@@ -18,6 +18,14 @@ const REPO: &str = env!("CARGO_PKG_REPOSITORY");
 /// Lo exige NOTICE.md con este texto exacto: no se traduce.
 const ATTRIBUTION: &str = "Based on Midulive by midudev (https://github.com/midudev/midulive)";
 
+/// Dirección de un archivo del repositorio, para abrirlo en el navegador.
+pub(super) fn repo_file_url(path: &str) -> String {
+    // La licencia y sus términos son los mismos en los dos repositorios.
+    let repo = if REPO.is_empty() { MIDULIVE_REPO } else { REPO };
+    // `HEAD` es la rama principal del repositorio, se llame como se llame.
+    format!("{repo}/blob/HEAD/{path}")
+}
+
 pub fn open(window: &mut Window, cx: &mut App) {
     if window.has_active_dialog(cx) {
         return;
@@ -27,9 +35,6 @@ pub fn open(window: &mut Window, cx: &mut App) {
 
 fn body(cx: &App) -> Div {
     let theme = cx.theme();
-    // La licencia y sus términos son los mismos en los dos repositorios.
-    // `HEAD` es la rama principal del repositorio, se llame como se llame.
-    let docs = if REPO.is_empty() { MIDULIVE_REPO } else { REPO };
     let link = |id: &'static str, label: &'static str, url: String| {
         Button::new(id).xsmall().ghost().icon(IconName::ExternalLink).label(label).on_click(move |_, _, cx| cx.open_url(&url))
     };
@@ -70,12 +75,12 @@ fn body(cx: &App) -> Div {
                     row.child(link("about-source", tr("Código fuente", "Source code"), REPO.into()))
                 })
                 .child(link("about-original", tr("Proyecto original", "Original project"), MIDULIVE_REPO.into()))
-                .child(link("about-license", tr("Licencia", "License"), format!("{docs}/blob/HEAD/LICENSE")))
-                .child(link("about-notice", tr("Términos adicionales", "Additional terms"), format!("{docs}/blob/HEAD/NOTICE.md")))
+                .child(link("about-license", tr("Licencia", "License"), repo_file_url("LICENSE")))
+                .child(link("about-notice", tr("Términos adicionales", "Additional terms"), repo_file_url("NOTICE.md")))
                 .child(link(
                     "about-third-party",
                     tr("Licencias de terceros", "Third-party licenses"),
-                    format!("{docs}/blob/HEAD/THIRD_PARTY_LICENSES.md"),
+                    repo_file_url("THIRD_PARTY_LICENSES.md"),
                 )),
         )
 }

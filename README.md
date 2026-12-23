@@ -43,7 +43,7 @@ Requires Windows 10 or later (x64).
 
 The app is not code-signed, so SmartScreen may warn you the first time: **More info → Run anyway**, only if you downloaded it from this repository. To update, replace the folder; your settings are kept elsewhere.
 
-**En español:** [guía de instalación paso a paso](docs/INSTALAR.md).
+**En español:** [guía de instalación paso a paso](docs/INSTALAR.md) y [tu propio relay gratis en Oracle Cloud](docs/RELAY-ORACLE.md).
 
 ## Build from source
 

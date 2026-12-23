@@ -10,18 +10,26 @@ It is optional. Use it if your upload can't carry every destination and you have
 
 ## Set up the server
 
+**En español:** [guía paso a paso con un servidor gratuito de Oracle Cloud](RELAY-ORACLE.md).
+
 You need a Debian or Ubuntu server with a public IP, enough monthly traffic (it sends one copy per platform) and SSH access with a private key **without a passphrase**. Use one that isn't already running nginx for something else.
 
-1. Copy the installer to the server, from a clone of this repository, and run it there:
+1. Connect to the server from PowerShell:
 
    ```powershell
-   scp -i C:\path\to\relay.key scripts/relay/install-relay.sh user@server:
-   ssh -t -i C:\path\to\relay.key user@server "bash install-relay.sh"
+   ssh -i C:\path\to\relay.key user@server
    ```
 
-   It installs nginx with its RTMP module, ffmpeg and jq. At the end it prints the ingest URL and the stream key: keep them private.
-2. Open **TCP port 1935** in the server's firewall and in your hosting provider's panel.
-3. In an SSH session, save the key of each platform (it's asked for hidden) and turn it on:
+2. Download the installer there and run it:
+
+   ```sh
+   curl -fsSLO https://raw.githubusercontent.com/JP98l-ux/escenaria/main/scripts/relay/install-relay.sh
+   bash install-relay.sh
+   ```
+
+   It installs nginx with its RTMP module, ffmpeg and jq, sets nginx to a single worker process and opens port 1935 in iptables if it's blocked. At the end it prints the ingest URL and the stream key: keep them private.
+3. Open **TCP port 1935** in your hosting provider's panel too.
+4. In an SSH session, save the key of each platform (it's asked for hidden) and turn it on:
 
    ```sh
    relay clave twitch
@@ -64,6 +72,7 @@ Each option keeps its own URL and key, so you can switch between them without pa
 | --- | --- |
 | `relay` | What is on and what is live now |
 | `relay on` / `relay off <platform>` | Turn a platform on or off (`todas` for all) |
+| `relay solo <platforms>` | Turn only those on |
 | `relay clave <platform>` | Change a platform's stream key |
 | `relay entrada` | Change the key Escenaria uses to reach the relay |
 | `relay logs [platform]` | Latest errors, with keys hidden |

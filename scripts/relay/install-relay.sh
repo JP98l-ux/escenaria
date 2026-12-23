@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# install-relay.sh — Prepara un servidor Debian/Ubuntu como Multistream Relay de Escenaria.
+# install-relay.sh — Prepara un servidor Debian/Ubuntu como relay de multistream (OBS o Escenaria).
 #
 # Qué hace:
 #   1. Instala nginx con su módulo RTMP, ffmpeg y jq.
@@ -9,11 +9,14 @@
 #      ffmpeg por plataforma activada (con reintento automático si una se cae).
 #   4. Crea el comando `relay` para elegir plataformas y guardar sus claves. La
 #      app lo usa por SSH.
-#   5. Escribe el bloque rtmp de nginx (con respaldo y verificación).
+#   5. Escribe el bloque rtmp de nginx (con respaldo y verificación) y deja nginx
+#      en un solo proceso, para que ninguna plataforma se quede sin video.
+#   6. Abre el puerto 1935 en el cortafuegos interno (iptables) si está bloqueado.
 #
 # Uso:  bash install-relay.sh   (con un usuario que pueda usar sudo, o como root)
 # Se puede repetir: no sobrescribe destinos.json ni la clave de entrada.
-# Guía: docs/RELAY.md
+# Guía: docs/RELAY-ORACLE.md (español) y docs/RELAY.md (inglés)
+# Licencia: GPL-3.0 (parte de Escenaria, basado en Midulive de midudev).
 
 set -euo pipefail
 
@@ -142,8 +145,8 @@ pids=()
 
 cleanup() {
   for p in "${pids[@]}"; do
+    kill  -TERM "$p"    2>/dev/null   # bucle de reintento (primero, para que no relance)
     pkill -TERM -P "$p" 2>/dev/null   # ffmpeg hijo
-    kill  -TERM "$p"    2>/dev/null   # bucle de reintento
   done
   exit 0
 }
@@ -239,7 +242,7 @@ case "${1:-estado}" in
     read -rsp "Clave de entrada nueva (letras, números, - y _) y Enter: " k; echo
     [[ "$k" =~ ^[A-Za-z0-9_-]{16,}$ ]] || { echo "Usa al menos 16 letras, números, - o _. No cambié nada"; exit 1; }
     printf '%s\n' "$k" > "$INGEST_KEY_FILE" || exit 1
-    echo "OK: escribe la misma clave en Escenaria (Ajustes → Emisión → Multistream Relay)"
+    echo "OK: escribe la misma clave en OBS o en Escenaria"
     ;;
   url)
     [ -n "${2:-}" ] && [ -n "${3:-}" ] || { echo "Uso: relay url <plataforma> <rtmp(s)://servidor/app/>"; exit 1; }
@@ -295,9 +298,15 @@ say "Respaldo de nginx.conf en $BACKUP"
 $SUDO cp -p "$NGINX_CONF" "$BACKUP"
 $SUDO chmod 600 "$BACKUP"   # puede llevar claves de emisión
 
-# Con varios procesos de nginx, ffmpeg puede conectar a uno que no tiene el stream:
-# rtmp_auto_push lo comparte entre todos.
+# Con varios procesos de nginx, ffmpeg puede conectar a uno que no tiene el stream
+# y quedarse esperando. rtmp_auto_push debería compartirlo, pero en pruebas falla a
+# veces; con un solo proceso no ocurre y sobra capacidad, porque no se recodifica.
 $SUDO sed -i -e '/^rtmp_auto_push /d' -e '/^rtmp {/,$d' "$NGINX_CONF"
+if grep -qE '^\s*worker_processes\s' <<<"$CONF_TXT"; then
+  $SUDO sed -i -E 's/^\s*worker_processes\s+[^;]+;/worker_processes 1;/' "$NGINX_CONF"
+else
+  $SUDO sed -i '1i worker_processes 1;' "$NGINX_CONF"
+fi
 $SUDO tee -a "$NGINX_CONF" >/dev/null <<EOF
 rtmp_auto_push on;
 rtmp {
@@ -308,6 +317,7 @@ rtmp {
     application $APP {
       live on;
       record off;
+      idle_streams off;   # al detener el stream, corta también los reenvíos
       allow play 127.0.0.1;
       deny play all;
 
@@ -329,14 +339,28 @@ if [ "$TEST_MODE" != "1" ]; then
     $SUDO nginx -t && $SUDO systemctl restart nginx
     die "Se restauró la configuración anterior. Revisa la salida de: sudo nginx -t"
   fi
+
+  # --- 7. Cortafuegos interno ---------------------------------------------------
+  # Las imágenes Ubuntu de Oracle rechazan todo menos SSH: la regla debe ir antes del REJECT.
+  if command -v iptables >/dev/null 2>&1 && $SUDO iptables -S INPUT 2>/dev/null | grep -qE 'REJECT|DROP'; then
+    if ! $SUDO iptables -C INPUT -p tcp --dport 1935 -j ACCEPT 2>/dev/null; then
+      say "Abriendo el puerto 1935 en iptables..."
+      $SUDO iptables -I INPUT 1 -p tcp --dport 1935 -j ACCEPT
+    fi
+    if command -v netfilter-persistent >/dev/null 2>&1; then
+      $SUDO netfilter-persistent save >/dev/null 2>&1 || warn "No pude guardar la regla de iptables: se perderá al reiniciar."
+    else
+      warn "Falta netfilter-persistent: la regla de iptables se perderá al reiniciar."
+    fi
+  fi
 fi
 
 echo
 say "¡Listo! Estado actual:"
 RELAY_CONF="$DEST_JSON" LOG_DIR="$LOG_DIR" $SUDO "$BIN_DIR/relay" estado
 echo
-say "Datos para Escenaria (Ajustes → Emisión → Multistream Relay). No los compartas:"
-echo "  URL de entrada:  rtmp://<IP o dominio de este servidor>/$APP"
+say "Datos para OBS (Ajustes → Emisión) o Escenaria (Multistream Relay). No los compartas:"
+echo "  Servidor (URL):  rtmp://<IP o dominio de este servidor>/$APP"
 if $SUDO test -s "$INGEST_KEY_FILE"; then
   echo "  Clave:           $($SUDO cat "$INGEST_KEY_FILE")"
 else
@@ -345,5 +369,6 @@ fi
 echo "  Usuario SSH:     $OWNER"
 echo
 echo "Falta guardar tus claves: relay clave twitch | relay clave kick | relay clave youtube"
-echo "y activar cada una con: relay on <plataforma>. Abre el puerto TCP 1935 en el cortafuegos."
+echo "y activar cada una con: relay on <plataforma>."
+echo "Abre también el puerto TCP 1935 en el panel de tu proveedor (en Oracle: Security List)."
 echo "Cierra la sesión SSH y vuelve a entrar para que 'relay logs' funcione sin sudo."

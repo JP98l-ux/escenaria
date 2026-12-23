@@ -29,7 +29,7 @@ El resultado debe coincidir con el del archivo `.sha256` publicado junto al zip 
 
 ¿Vienes de OBS? Puedes importar tus escenas con **Importar escenas (OBS)…** en el panel Escenas.
 
-El resto está en la [guía](GUIDE.md) (en inglés). Para emitir a varias plataformas subiendo una sola señal, mira [Multistream Relay](RELAY.md).
+El resto está en la [guía](GUIDE.md) (en inglés). Para emitir a varias plataformas subiendo una sola señal, monta [tu propio relay gratis en Oracle Cloud](RELAY-ORACLE.md) o usa un [servicio de multistream](RELAY.md#use-another-server) (en inglés).
 
 ## Actualizar
 
