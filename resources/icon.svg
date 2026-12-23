@@ -1,9 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
-  <!-- Icono de Escenaria: un punto de luz ilumina tres pantallas (una emisión, varios destinos). -->
-  <rect x="32" y="32" width="960" height="960" rx="220" fill="#88c1d8"/>
-  <path d="M240 512L640 196V828Z" fill="#e8f7f4"/>
-  <circle cx="276" cy="512" r="116" fill="#20212c"/>
-  <rect x="584" y="172" width="300" height="190" rx="48" fill="#20212c"/>
-  <rect x="584" y="417" width="300" height="190" rx="48" fill="#20212c"/>
-  <rect x="584" y="662" width="300" height="190" rx="48" fill="#20212c"/>
+  <!-- Icono de Escenaria: un foco de teatro ilumina tres pantallas sobre el escenario (una emisión, varios destinos). -->
+  <rect x="32" y="32" width="960" height="960" rx="220" fill="#5d7e8e"/>
+  <path d="M335 432L575 325L790 640V840H230V590Z" fill="#88c1d8"/>
+  <g transform="translate(405 282) rotate(66)">
+    <path d="M-110 -80H-10L110 -128V128L-10 80H-110A80 80 0 0 1 -110 -80Z" fill="#20212c" stroke="#20212c" stroke-width="36" stroke-linejoin="round"/>
+  </g>
+  <rect x="166" y="550" width="160" height="300" rx="44" fill="#e8f7f4"/>
+  <rect x="362" y="640" width="300" height="210" rx="48" fill="#e8f7f4"/>
+  <rect x="698" y="590" width="160" height="260" rx="44" fill="#e8f7f4"/>
 </svg>
