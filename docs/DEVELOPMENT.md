@@ -55,6 +55,8 @@ cargo run -- --selftest --list    # detected displays, windows, cameras and micr
 $env:ESCENARIA_FRAME_TIMINGS = 1; cargo run --release -- --selftest --1080p60 --secs 10   # per-frame timings
 ```
 
+Release builds are windowed apps without a console of their own: these modes write to the terminal that launched them.
+
 Selftest options: `--hevc`, `--software`, `--flv`, `--camera`, `--mic`, `--display`, `--window <id>`, `--video <path>`, `--browser <url>`, `--effects`, `--vertical`, `--late-vertical`, `--preview-vertical`, `--transition`, `--snapshot <file.png>`.
 
 Long-running tests:

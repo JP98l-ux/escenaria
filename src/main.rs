@@ -6,6 +6,9 @@
 //! Escenaria: alternativa nativa a OBS para Windows. Todo el código `unsafe` (FFI con
 //! los frameworks del sistema) vive en `crates/platform`, tras APIs seguras.
 #![forbid(unsafe_code)]
+// Sin esto Windows abre una consola junto a la app, y cerrarla corta el directo.
+// En depuración se conserva para ver el registro.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 #[macro_use]
 mod i18n;
@@ -20,14 +23,19 @@ mod youtube;
 mod ui;
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let import_obs = args.iter().any(|a| a == "--import-obs");
+    let selftest = args.iter().any(|a| a == "--selftest");
     logging::init();
+    if import_obs || selftest {
+        platform::process::attach_parent_console();
+    }
     log_system();
     config::import_from_midulive();
-    let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a == "--import-obs") {
+    if import_obs {
         std::process::exit(obs_import::cli(&args));
     }
-    if args.iter().any(|a| a == "--selftest") {
+    if selftest {
         // La prueba corre en un hilo, como el motor en la app real.
         std::thread::spawn(move || std::process::exit(selftest::run(&args)));
         platform::process::run_main_loop();

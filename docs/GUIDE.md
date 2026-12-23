@@ -84,9 +84,11 @@ Turn it on in **Settings → Video** (1080×1920, 720×1280 or 4:5). It has its 
 With Escenaria closed, in a terminal opened in its folder:
 
 ```powershell
-.\escenaria.exe --import-obs --dry-run   # preview
-.\escenaria.exe --import-obs             # import
+Start-Process .\escenaria.exe "--import-obs --dry-run" -Wait -NoNewWindow   # preview
+Start-Process .\escenaria.exe "--import-obs" -Wait -NoNewWindow             # import
 ```
+
+`-Wait` holds the prompt until the report is finished.
 
 Imports the active OBS profile and scene collection: canvas, encoder, bitrates, recording folder, stream service, Aitum Multistream outputs, microphone and the main canvas's scenes and sources. Your previous settings are backed up first, and a report lists anything without an equivalent. `--obs-dir <folder>` reads another OBS installation.
 

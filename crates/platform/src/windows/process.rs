@@ -3,6 +3,7 @@
 //! Hilos, métricas (CPU y memoria) y prioridades.
 
 use windows::Win32::Foundation::FILETIME;
+use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 use windows::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX, PROCESS_MEMORY_COUNTERS_EX2,
 };
@@ -11,6 +12,19 @@ use windows::Win32::System::Threading::{
     THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_HIGHEST,
 };
 use windows::core::w;
+
+/// Usa la terminal desde la que se lanzó la app, si la hay.
+///
+/// El ejecutable publicado es de ventana (sin consola propia), así que sin esto
+/// los modos de línea de órdenes no mostrarían nada. Las salidas ya redirigidas
+/// a un archivo o una tubería se conservan.
+pub fn attach_parent_console() {
+    // SAFETY: sólo recibe una constante. Falla sin consecuencias si no hay
+    // terminal o si el proceso ya tiene una (compilación de depuración).
+    if let Err(e) = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } {
+        log::debug!("Sin terminal del proceso padre: {e}");
+    }
+}
 
 /// Ejecuta `work` en un hilo propio llamado `name`, capturando pánicos para
 /// que un fallo al cerrar una sesión no tumbe la app.
