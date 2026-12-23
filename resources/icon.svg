@@ -1,27 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
-  <!-- Icono de Escenaria: un escenario con el telón abierto y un foco sobre las tablas. -->
-  <defs>
-    <linearGradient id="back" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#5b2a86"/>
-      <stop offset="1" stop-color="#2a1250"/>
-    </linearGradient>
-    <linearGradient id="curtain" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#ff6a4d"/>
-      <stop offset="1" stop-color="#e0325a"/>
-    </linearGradient>
-    <linearGradient id="beam" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#ffe08a" stop-opacity=".95"/>
-      <stop offset="1" stop-color="#ffd35c" stop-opacity=".7"/>
-    </linearGradient>
-    <clipPath id="body"><rect x="80" y="80" width="864" height="864" rx="200"/></clipPath>
-  </defs>
-  <g clip-path="url(#body)">
-    <rect x="80" y="80" width="864" height="864" fill="url(#back)"/>
-    <path d="M462 200h100l170 540H292z" fill="url(#beam)"/>
-    <rect x="80" y="740" width="864" height="204" fill="#ffb23e"/>
-    <ellipse cx="512" cy="790" rx="215" ry="34" fill="#fff0bf"/>
-    <path d="M80 200h330c-10 230-110 400-210 540H80z" fill="url(#curtain)"/>
-    <path d="M944 200H614c10 230 110 400 210 540h120z" fill="url(#curtain)"/>
-    <path d="M80 80h864v150c0 40-32 72-72 72s-72-32-72-72c0 40-32 72-72 72s-72-32-72-72c0 40-32 72-72 72s-72-32-72-72c0 40-32 72-72 72s-72-32-72-72c0 40-32 72-72 72s-72-32-72-72c0 40-32 72-72 72s-72-32-72-72z" fill="#c7204d"/>
-  </g>
+  <!-- Icono de Escenaria: un punto de luz ilumina tres pantallas (una emisión, varios destinos). -->
+  <rect x="32" y="32" width="960" height="960" rx="220" fill="#88c1d8"/>
+  <path d="M240 512L640 196V828Z" fill="#e8f7f4"/>
+  <circle cx="276" cy="512" r="116" fill="#20212c"/>
+  <rect x="584" y="172" width="300" height="190" rx="48" fill="#20212c"/>
+  <rect x="584" y="417" width="300" height="190" rx="48" fill="#20212c"/>
+  <rect x="584" y="662" width="300" height="190" rx="48" fill="#20212c"/>
 </svg>
