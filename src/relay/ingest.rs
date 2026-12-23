@@ -5,7 +5,7 @@
 //! veces). Los demás destinos (verticales, Instagram, TikTok, X,
 //! personalizados) siguen saliendo directos.
 
-use super::{RelayPlatform, RelayServer};
+use super::{RelayPlatform, RelayServer, RelayTarget};
 use crate::config::{Canvas, Config, Destination, Platform};
 
 /// Identificador reservado del destino del relay (los de usuario son aleatorios).
@@ -33,13 +33,23 @@ impl RelayPlatform {
 }
 
 impl RelayServer {
+    /// URL y clave de entrada del servidor elegido.
+    fn ingest(&self) -> (&str, &str) {
+        let (url, key) = match self.target {
+            RelayTarget::Own => (&self.ingest_url, &self.stream_key),
+            RelayTarget::Other => (&self.other_url, &self.other_key),
+        };
+        (url.trim(), key.trim())
+    }
+
     pub fn is_ingest_configured(&self) -> bool {
-        !self.ingest_url.trim().is_empty() && !self.stream_key.trim().is_empty()
+        let (url, key) = self.ingest();
+        !url.is_empty() && !key.is_empty()
     }
 
     /// La URL de entrada escrita no es una URL RTMP válida (vacía no es error).
     pub fn ingest_error(&self) -> Option<String> {
-        let url = self.ingest_url.trim();
+        let (url, _) = self.ingest();
         if url.is_empty() {
             return None;
         }
@@ -48,18 +58,19 @@ impl RelayServer {
 
     /// La entrada es `rtmp://` (sin TLS): la clave y el vídeo viajan sin cifrar.
     pub fn is_ingest_unencrypted(&self) -> bool {
-        let scheme = self.ingest_url.trim().split_once("://").map(|(scheme, _)| scheme);
+        let scheme = self.ingest().0.split_once("://").map(|(scheme, _)| scheme);
         scheme.is_some_and(|s| s.eq_ignore_ascii_case("rtmp"))
     }
 
     /// Destino RTMP del relay, en el lienzo principal.
     pub fn ingest_destination(&self) -> Destination {
+        let (url, key) = self.ingest();
         Destination {
             id: RELAY_DEST_ID,
             name: RELAY_DEST_NAME.into(),
             enabled: true,
-            server: self.ingest_url.trim().into(),
-            key: self.stream_key.trim().into(),
+            server: url.into(),
+            key: key.into(),
             canvas: Canvas::Main,
             ..Destination::new(Platform::Custom)
         }
@@ -200,6 +211,34 @@ mod tests {
     }
 
     #[test]
+    fn each_relay_server_keeps_its_own_url_and_key() {
+        let mut config = config_with_relay(true);
+        config.relay.target = RelayTarget::Other;
+        assert!(config.relay_problem().is_some(), "el otro servidor aún no tiene datos");
+        assert!(config.stream_destinations().iter().all(|d| d.id != RELAY_DEST_ID), "no se emite al propio por error");
+
+        // Hay servicios cuya URL no lleva nada detrás del dominio.
+        config.relay.other_url = "rtmp://multi.example.invalid".into();
+        config.relay.other_key = " otra ".into();
+        assert_eq!(config.relay_problem(), None);
+        let relay = config.relay.ingest_destination();
+        assert_eq!((relay.server.as_str(), relay.key.as_str()), ("rtmp://multi.example.invalid", "otra"));
+        assert_eq!(platforms(&config.stream_destinations()).len(), 2, "Twitch, Kick y YouTube no salen también directos");
+
+        config.relay.target = RelayTarget::Own;
+        let relay = config.relay.ingest_destination();
+        assert_eq!((relay.server.as_str(), relay.key.as_str()), ("rtmp://relay.example.invalid/live", "secreta"));
+    }
+
+    #[test]
+    fn a_config_from_before_the_selector_keeps_the_own_server() {
+        let old = r#"{"host":"h","user":"u","key_path":"k","stream_via_relay":true,"ingest_url":"rtmp://h/live"}"#;
+        let relay: RelayServer = serde_json::from_str(old).unwrap();
+        assert_eq!(relay.target, RelayTarget::Own);
+        assert_eq!(relay.ingest().0, "rtmp://h/live");
+    }
+
+    #[test]
     fn relay_bitrate_cap_is_the_strictest_platform() {
         let strictest = [Platform::Twitch, Platform::Kick, Platform::YouTube].map(Platform::max_bitrate_kbps);
         assert_eq!(RelayPlatform::max_bitrate_kbps(), strictest.into_iter().min().unwrap());
@@ -209,9 +248,13 @@ mod tests {
 #[cfg(test)]
 #[test]
 fn relay_stream_key_is_never_saved_in_plain_text() {
-    let relay = RelayServer { stream_key: "live_clave_secreta".into(), ..RelayServer::default() };
+    let relay = RelayServer {
+        stream_key: "live_clave_secreta".into(),
+        other_key: "live_otra_secreta".into(),
+        ..RelayServer::default()
+    };
     let json = serde_json::to_string(&relay).unwrap();
-    assert!(!json.contains("live_clave_secreta"), "{json}");
+    assert!(!json.contains("live_clave_secreta") && !json.contains("live_otra_secreta"), "{json}");
     let back: RelayServer = serde_json::from_str(&json).unwrap();
-    assert_eq!(back.stream_key, "live_clave_secreta");
+    assert_eq!(back, relay);
 }

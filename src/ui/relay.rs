@@ -1,13 +1,15 @@
 //! Ajustes → Emisión → Multistream Relay: el servidor y a qué plataformas
 //! reenvía. Cada orden va por SSH en segundo plano y devuelve el estado nuevo.
+//! De un servidor ajeno sólo se piden la URL y la clave de entrada.
 
 use super::main_view::MainView;
 use super::palette;
 use crate::i18n::tr;
-use crate::relay::{self, RelayCommand, RelayError, RelayPlatform, RelayServer, RelayState};
+use crate::relay::{self, RelayCommand, RelayError, RelayPlatform, RelayServer, RelayState, RelayTarget};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -22,8 +24,9 @@ enum Status {
 
 pub struct RelayPanel {
     main: Entity<MainView>,
-    /// Servidor, usuario y ruta de la clave SSH; URL de entrada RTMP y clave de emisión.
-    inputs: [Entity<InputState>; 5],
+    /// Servidor, usuario y ruta de la clave SSH; URL de entrada RTMP y clave de
+    /// emisión del servidor propio, y las del ajeno.
+    inputs: [Entity<InputState>; 7],
     status: Status,
     /// Hay una orden en curso: los controles esperan a su respuesta.
     busy: bool,
@@ -42,6 +45,8 @@ impl RelayPanel {
         let set_key: SetField = |s, v| s.key_path = v;
         let set_ingest: SetField = |s, v| s.ingest_url = v;
         let set_stream_key: SetField = |s, v| s.stream_key = v;
+        let set_other_url: SetField = |s, v| s.other_url = v;
+        let set_other_key: SetField = |s, v| s.other_key = v;
         let mut subs = Vec::new();
         let inputs = [
             (saved.host.clone(), tr("Servidor (IP o dominio)", "Server (IP or domain)"), false, set_host),
@@ -49,6 +54,8 @@ impl RelayPanel {
             (saved.key_path.clone(), tr("Ruta de la clave SSH privada", "Path to the private SSH key"), false, set_key),
             (saved.ingest_url.clone(), tr("URL de entrada (rtmp://servidor/app)", "Ingest URL (rtmp://server/app)"), false, set_ingest),
             (saved.stream_key.clone(), tr("Clave de emisión del relay", "Relay stream key"), true, set_stream_key),
+            (saved.other_url.clone(), tr("URL del servidor (rtmp:// o rtmps://)", "Server URL (rtmp:// or rtmps://)"), false, set_other_url),
+            (saved.other_key.clone(), tr("Clave de emisión", "Stream key"), true, set_other_key),
         ]
         .map(|(value, placeholder, masked, set)| {
             let state =
@@ -67,10 +74,26 @@ impl RelayPanel {
             state
         });
         let mut this = Self { main, inputs, status: Status::Idle, busy: false, changed: false, _subs: subs };
-        if saved.is_configured() {
+        if saved.target == RelayTarget::Own && saved.is_configured() {
             this.run(saved, RelayCommand::Status, cx);
         }
         this
+    }
+
+    fn set_target(&mut self, target: RelayTarget, cx: &mut Context<Self>) {
+        // A mitad de directo cambiaría a qué se conecta: sólo antes de empezar.
+        if self.main.read(cx).engine.is_streaming() {
+            return;
+        }
+        self.main.update(cx, |m, cx| {
+            m.config.relay.target = target;
+            m.settings_changed(cx);
+        });
+        let pending = self.status == Status::Idle && self.main.read(cx).config.relay.is_configured();
+        if target == RelayTarget::Own && pending {
+            self.send(RelayCommand::Status, cx);
+        }
+        cx.notify();
     }
 
     fn send(&mut self, command: RelayCommand, cx: &mut Context<Self>) {
@@ -157,7 +180,9 @@ impl RelayPanel {
         let can_enable = relay.is_ingest_configured() && ingest_error.is_none();
         let streaming = m.engine.is_streaming();
         let theme = cx.theme().clone();
-        let [_, _, _, ingest, stream_key] = &self.inputs;
+        let [_, _, _, own_url, own_key, other_url, other_key] = &self.inputs;
+        let own = relay.target == RelayTarget::Own;
+        let (ingest, stream_key) = if own { (own_url, own_key) } else { (other_url, other_key) };
         let main = self.main.clone();
         v_flex()
             .gap_2()
@@ -186,6 +211,11 @@ impl RelayPanel {
                     "Escenaria uploads a single stream to the relay; Twitch, Kick and YouTube on the main canvas aren't \
                      streamed directly. Vertical and other destinations are unaffected.",
                 )
+            } else if !own {
+                tr(
+                    "Apagado, Escenaria emite directo a cada destino activo. Encendido, sube una sola señal a este servidor.",
+                    "When off, Escenaria streams directly to each active destination. When on, it uploads a single stream to this server.",
+                )
             } else {
                 tr(
                     "Apagado, Escenaria emite directo a cada destino activo. Encendido, usa la URL y la clave que \
@@ -205,8 +235,8 @@ impl RelayPanel {
             })
             .when(unencrypted, |el| {
                 el.child(div().text_xs().text_color(palette::warn()).child(tr(
-                    "Con rtmp:// la clave y el vídeo viajan sin cifrar. Si tu relay admite rtmps://, úsalo.",
-                    "With rtmp:// the key and video travel unencrypted. Use rtmps:// if your relay supports it.",
+                    "Con rtmp:// la clave y el vídeo viajan sin cifrar. Si el servidor admite rtmps://, úsalo.",
+                    "With rtmp:// the key and video travel unencrypted. Use rtmps:// if the server supports it.",
                 )))
             })
             .when(streaming, |el| {
@@ -245,22 +275,14 @@ impl RelayPanel {
     }
 }
 
-impl Render for RelayPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl RelayPanel {
+    /// Conexión SSH y plataformas del servidor propio.
+    fn own_server_block(&self, cx: &mut Context<Self>) -> Div {
         let configured = self.main.read(cx).config.relay.is_configured();
         let ready = matches!(self.status, Status::Ready(_));
-        let theme = cx.theme().clone();
-        let [host, user, key, _, _] = &self.inputs;
+        let [host, user, key, ..] = &self.inputs;
         v_flex()
             .gap_2()
-            .pt_3()
-            .border_t_1()
-            .border_color(theme.border)
-            .child(div().text_sm().font_semibold().child("Multistream Relay"))
-            .child(div().text_xs().text_color(theme.muted_foreground).child(tr(
-                "Tu servidor recibe la emisión y la reenvía a las plataformas que actives aquí.",
-                "Your server receives the stream and forwards it to the platforms you turn on here.",
-            )))
             .child(h_flex().gap_2().child(div().flex_1().child(Input::new(host).small())).child(div().w(px(180.)).child(Input::new(user).small())))
             .child(Input::new(key).small())
             .child(
@@ -299,6 +321,42 @@ impl Render for RelayPanel {
                     }),
             )
             .child(self.status_block(cx))
+    }
+}
+
+impl Render for RelayPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let m = self.main.read(cx);
+        let target = m.config.relay.target;
+        let streaming = m.engine.is_streaming();
+        let theme = cx.theme().clone();
+        v_flex()
+            .gap_2()
+            .pt_3()
+            .border_t_1()
+            .border_color(theme.border)
+            .child(div().text_sm().font_semibold().child("Multistream Relay"))
+            .child(
+                TabBar::new("relay-target")
+                    .segmented()
+                    .small()
+                    .selected_index(RelayTarget::ALL.iter().position(|t| *t == target).unwrap_or(0))
+                    .children(RelayTarget::ALL.map(|t| Tab::new().label(t.label()).disabled(streaming)))
+                    .on_click(cx.listener(|this, ix: &usize, _, cx| this.set_target(RelayTarget::ALL[*ix], cx))),
+            )
+            .child(div().text_xs().text_color(theme.muted_foreground).child(match target {
+                RelayTarget::Own => tr(
+                    "Tu servidor recibe la emisión y la reenvía a las plataformas que actives aquí.",
+                    "Your server receives the stream and forwards it to the platforms you turn on here.",
+                ),
+                RelayTarget::Other => tr(
+                    "Un servicio de multistream o cualquier servidor RTMP recibe la emisión y la reenvía. Las \
+                     plataformas se activan en su web, no aquí.",
+                    "A multistream service or any RTMP server receives the stream and forwards it. Platforms are \
+                     turned on at their website, not here.",
+                ),
+            }))
+            .when(target == RelayTarget::Own, |el| el.child(self.own_server_block(cx)))
             .child(self.ingest_block(cx))
     }
 }

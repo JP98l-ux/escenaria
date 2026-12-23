@@ -34,7 +34,7 @@ If a camera or microphone doesn't show up, check that desktop apps are allowed t
 
 The **Destinations** switches work mid-stream: turning one on joins it right away, turning one off asks first and the rest keep streaming. A destination that drops retries after 1, 2, 4 and 8 s, then every 10 s.
 
-To upload a single stream to your own server and let it reach Twitch, Kick and YouTube, see [Multistream Relay](RELAY.md).
+To upload a single stream to your own server, or to a multistream service, and let it reach Twitch, Kick and YouTube, see [Multistream Relay](RELAY.md).
 
 ## Vertical canvas
 

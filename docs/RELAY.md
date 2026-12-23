@@ -2,7 +2,7 @@
 
 By default Escenaria opens one connection per platform, so every destination adds to your upload: three at 6 Mbps need about 18 Mbps. With a relay, your PC uploads **one** stream to a server of your own, which forwards it to Twitch, Kick and YouTube without re-encoding.
 
-It is optional. Use it if your upload can't carry every destination and you have (or can rent) a small Linux server.
+It is optional. Use it if your upload can't carry every destination and you have (or can rent) a small Linux server. If you don't, [use another server](#use-another-server).
 
 - Twitch, Kick and YouTube get the same video: H.264, at the bitrate of the strictest one.
 - Vertical destinations, Instagram, TikTok, X and custom servers still go out directly from your PC.
@@ -32,7 +32,7 @@ You need a Debian or Ubuntu server with a public IP, enough monthly traffic (it 
 
 ## Set up Escenaria
 
-In **Settings → Stream → Multistream Relay**, fill in:
+In **Settings → Stream → Multistream Relay → My server**, fill in:
 
 | Field | Value |
 | --- | --- |
@@ -45,6 +45,18 @@ In **Settings → Stream → Multistream Relay**, fill in:
 Press **Connect**: the platforms appear with their switches. Then turn on **Stream via relay** and start streaming as usual. Changes to the switches apply the next time you start.
 
 Try it first with Twitch's **Test mode** in that same panel: nobody sees the stream, and you can check it in [Twitch Inspector](https://inspector.twitch.tv).
+
+## Use another server
+
+A multistream service, or any RTMP server that forwards your stream, works too:
+
+1. On the service's website, add your platforms and turn them on.
+2. In **Settings → Stream → Multistream Relay**, choose **Other servers** and paste the URL and stream key the service gives you for OBS.
+3. Turn on **Stream via relay**. Twitch, Kick and YouTube then stop streaming directly from your PC, so they don't go live twice.
+
+Escenaria only sends the stream there: platforms are turned on and off at the service, and it may keep your platform keys. Many of them forward the video as it arrives, so stay within the strictest platform's bitrate (6000 kbps is safe for Twitch).
+
+Each option keeps its own URL and key, so you can switch between them without pasting them again.
 
 ## Commands on the server
 

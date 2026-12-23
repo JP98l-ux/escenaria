@@ -1,6 +1,7 @@
 //! Multistream Relay: un servidor propio (nginx-rtmp + ffmpeg) recibe la
 //! emisión y la reenvía a las plataformas activadas. Se controla por SSH con
-//! el comando `relay` que instala `install-relay.sh` en el servidor.
+//! el comando `relay` que instala `install-relay.sh` en el servidor. También
+//! puede ser un servidor ajeno: de él sólo se usan su URL y su clave RTMP.
 //!
 //! Las órdenes son un conjunto cerrado: nunca se pasa texto del usuario al
 //! shell remoto. Los cambios valen desde el siguiente inicio de emisión.
@@ -29,6 +30,28 @@ const WAIT_STEP: Duration = Duration::from_millis(50);
 /// La respuesta es un JSON pequeño: más que esto no se guarda.
 const MAX_OUTPUT_BYTES: u64 = 1024 * 1024;
 
+/// A qué servidor se sube la señal del relay.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RelayTarget {
+    /// El del usuario, que Escenaria controla por SSH.
+    #[default]
+    Own,
+    /// Un servicio de multistream o cualquier otro servidor RTMP: las
+    /// plataformas se activan allí.
+    Other,
+}
+
+impl RelayTarget {
+    pub const ALL: [Self; 2] = [Self::Own, Self::Other];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Own => crate::i18n::tr("Mi servidor", "My server"),
+            Self::Other => crate::i18n::tr("Otros servidores", "Other servers"),
+        }
+    }
+}
+
 /// Servidor del relay (Ajustes → Emisión). Vacío: sin relay.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -44,6 +67,11 @@ pub struct RelayServer {
     pub ingest_url: String,
     #[serde(with = "crate::config::secret")]
     pub stream_key: String,
+    /// Cuál se usa. Cada uno guarda su URL y su clave, para cambiar sin volver a pegarlas.
+    pub target: RelayTarget,
+    pub other_url: String,
+    #[serde(with = "crate::config::secret")]
+    pub other_key: String,
 }
 
 impl RelayServer {

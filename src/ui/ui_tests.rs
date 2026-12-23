@@ -817,6 +817,26 @@ fn resync_button_realigns_a_running_broadcast_twice(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("resync-stream").is_none());
 }
 
+/// Ajustes → Emisión con cada opción de Multistream Relay.
+#[gpui_kit::test]
+fn renders_both_relay_servers(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    for target in crate::relay::RelayTarget::ALL {
+        main.update(cx, |m, _| {
+            m.config.relay.target = target;
+            m.config.relay.other_url = "rtmp://multi.example.invalid".into();
+            m.config.relay.other_key = "k".into();
+        });
+        cx.update_window(handle, |_, window, cx| {
+            main.update(cx, |m, cx| settings::open_tab(m, 0, window, cx));
+            frame(window, cx);
+            assert!(window.has_active_dialog(cx));
+            window.close_dialog(cx);
+        })
+        .unwrap();
+    }
+}
+
 /// Ajustes → Emisión con Twitch Enhanced Broadcasting activado, en pleno
 /// directo y con Twitch emitiendo normal porque no estaba disponible.
 #[gpui_kit::test]
