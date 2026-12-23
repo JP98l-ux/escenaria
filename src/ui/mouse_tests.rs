@@ -9,7 +9,7 @@ use gpui_kit::{
 };
 
 fn config_with_box() -> (Config, u64) {
-    let dir = std::env::temp_dir().join(format!("midulive-mouse-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("escenaria-mouse-test-{}", std::process::id()));
     crate::config::use_test_dir(dir);
     let mut config = Config::default();
     config.audio.mic_enabled = false;
@@ -109,7 +109,7 @@ fn stream_shortcut_starts_and_stops_the_broadcast(cx: &mut TestAppContext) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         cx.set_reduce_motion(true);
-        cx.bind_keys([gpui_kit::KeyBinding::new("cmd-shift-s", super::ToggleStream, None)]);
+        super::bind_keys(cx);
     });
     let (mut config, _) = config_with_box();
     config.video.width = 640;
@@ -135,10 +135,10 @@ fn stream_shortcut_starts_and_stops_the_broadcast(cx: &mut TestAppContext) {
     .unwrap();
 
     let mut cx = VisualTestContext::from_window(handle, cx);
-    cx.simulate_keystrokes("cmd-shift-s");
-    main.read_with(&cx, |m, _| assert!(m.engine.is_streaming(), "⇧⌘S debe iniciar la transmisión"));
-    cx.simulate_keystrokes("cmd-shift-s");
-    main.read_with(&cx, |m, _| assert!(!m.engine.is_streaming(), "⇧⌘S de nuevo la detiene"));
+    cx.simulate_keystrokes("ctrl-shift-s");
+    main.read_with(&cx, |m, _| assert!(m.engine.is_streaming(), "Ctrl+Shift+S debe iniciar la transmisión"));
+    cx.simulate_keystrokes("ctrl-shift-s");
+    main.read_with(&cx, |m, _| assert!(!m.engine.is_streaming(), "Ctrl+Shift+S de nuevo la detiene"));
     main.update(&mut cx, |m, _| m.engine.shutdown());
 }
 

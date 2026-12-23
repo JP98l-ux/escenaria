@@ -68,7 +68,7 @@ impl Recorder {
         let (bytes2, error2, delivery2) = (bytes.clone(), error.clone(), delivery.clone());
         let space_dir = PathBuf::from(dir);
         let worker = std::thread::Builder::new()
-            .name("midulive-record".into())
+            .name("escenaria-record".into())
             .spawn(move || {
                 let mut state = Rebase::default();
                 let mut next_space_check = std::time::Instant::now();
@@ -126,7 +126,7 @@ impl Recorder {
     }
 
     pub fn push(&self, pkt: &MediaPacket) {
-        if pkt.track != 0 || pkt.kind == PacketKind::Script {
+        if !records(pkt) {
             return;
         }
         let mut delivery = self.delivery.lock();
@@ -173,14 +173,25 @@ impl Recorder {
     }
 }
 
+/// Lo que va al MP4: el vídeo de la pista principal, la cabecera AAC (la misma
+/// para las dos mezclas) y el audio de `music::RECORDED_AUDIO`.
+fn records(pkt: &MediaPacket) -> bool {
+    match pkt.kind {
+        PacketKind::Script => false,
+        PacketKind::Video => pkt.track == 0,
+        PacketKind::Audio if pkt.header => pkt.track == 0,
+        PacketKind::Audio => pkt.track == super::music::RECORDED_AUDIO,
+    }
+}
+
 /// Con menos espacio libre que esto se cierra la grabación (aún cabe su índice
 /// y el sistema, y el directo, siguen funcionando con el disco sin llenar).
 const MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const SPACE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Sin poder consultar el espacio libre se sigue grabando.
 fn check_free_space(dir: &Path) -> std::io::Result<()> {
-    let Ok(stats) = rustix::fs::statvfs(dir) else { return Ok(()) };
-    let free = stats.f_bavail.saturating_mul(stats.f_frsize);
+    let Some(free) = platform::host::free_disk_space(dir) else { return Ok(()) };
     if free < MIN_FREE_BYTES {
         let gb = free as f64 / 1e9;
         return Err(std::io::Error::other(trf!(
@@ -193,10 +204,10 @@ fn check_free_space(dir: &Path) -> std::io::Result<()> {
 
 fn unique_path(dir: &Path, ext: &str) -> PathBuf {
     let stamp = local_timestamp();
-    let mut path = dir.join(format!("Midulive {stamp}.{ext}"));
+    let mut path = dir.join(format!("Escenaria {stamp}.{ext}"));
     let mut n = 2;
     while path.exists() {
-        path = dir.join(format!("Midulive {stamp} ({n}).{ext}"));
+        path = dir.join(format!("Escenaria {stamp} ({n}).{ext}"));
         n += 1;
     }
     path
@@ -364,7 +375,7 @@ struct MovieIndex {
     hevc: bool,
     video_config: Vec<u8>,
     /// Configuraciones del códec que llegaron con la grabación en marcha (al
-    /// recrearse la sesión de VideoToolbox puede cambiar su SPS/PPS) y la
+    /// recrearse la sesión del codificador puede cambiar su SPS/PPS) y la
     /// muestra desde la que valen. Cada una es otra descripción en `stsd`: sin
     /// ellas, lo grabado después se decodificaría con la anterior.
     later_configs: Vec<(u32, Vec<u8>)>,
@@ -1102,7 +1113,7 @@ mod tests {
             mp4.packet(frame * 33, &flv::video_frame(&[7; 50], frame % 30 == 0, frame * 33, 0, false)).unwrap();
             if frame == 59 {
                 mp4.packet(0, &header(&a)).unwrap(); // repetida: no cambia nada
-                mp4.packet(0, &header(&b)).unwrap(); // la sesión de VideoToolbox se recreó
+                mp4.packet(0, &header(&b)).unwrap(); // la sesión del codificador se recreó
             }
         }
         mp4.finish().unwrap();
@@ -1113,17 +1124,16 @@ mod tests {
         assert!(bytes.windows(a.len()).any(|w| w == a) && bytes.windows(b.len()).any(|w| w == b));
     }
 
-    /// Con VideoToolbox de verdad: dos sesiones con perfiles distintos (otro
-    /// SPS) en el mismo MP4. `MIDULIVE_MP4_OUT` guarda el archivo para
+    /// Con codificadores de verdad: dos sesiones con perfiles distintos (otro
+    /// SPS) en el mismo MP4. `ESCENARIA_MP4_OUT` guarda el archivo para
     /// decodificarlo (p. ej. `ffmpeg -v error -i ARCHIVO -f null -`).
     #[test]
-    #[ignore = "VideoToolbox; deja el MP4 en MIDULIVE_MP4_OUT"]
+    #[ignore = "codificador por hardware; deja el MP4 en ESCENARIA_MP4_OUT"]
     fn codec_change_mid_recording_with_real_encoders() {
         use crate::config::{EncoderKind, H264Profile, RateControl};
         use crate::engine::sys::{BufferPool, ColorMatrix};
         use crate::engine::video_encoder::{VideoEncoder, VideoEncoderConfig};
-        use objc2_core_video::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-        let pool = BufferPool::new(320, 180, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, ColorMatrix::Bt709).unwrap();
+        let pool = BufferPool::new(320, 180, platform::cv::format::NV12_VIDEO_RANGE, ColorMatrix::Bt709).unwrap();
         let frame = pool.next().unwrap();
         let mut packets = Vec::new();
         for (profile, from) in [(H264Profile::Main, 0u64), (H264Profile::High, 30)] {
@@ -1150,7 +1160,7 @@ mod tests {
         let (descriptions, stsc) = video_descriptions(&bytes);
         assert_eq!(descriptions, 2, "Main y High tienen SPS distintos");
         assert_eq!(stsc.len(), 2);
-        if let Some(path) = std::env::var_os("MIDULIVE_MP4_OUT") {
+        if let Some(path) = std::env::var_os("ESCENARIA_MP4_OUT") {
             std::fs::write(path, &bytes).unwrap();
         }
     }
@@ -1169,9 +1179,10 @@ mod tests {
         recorder.push(&frame(false, 33)); // cola llena: se pierde
         assert!(rx.try_recv().unwrap().keyframe);
         recorder.push(&frame(false, 66)); // depende del perdido
-        recorder.push(&flv::audio_frame(&[3; 8], 70)); // sale antes la cabecera pendiente y luego el audio
+        let audio = flv::audio_frame_track(&[3; 8], 70, super::super::music::RECORDED_AUDIO);
+        recorder.push(&audio); // sale antes la cabecera pendiente y luego el audio
         assert!(rx.try_recv().unwrap().header);
-        recorder.push(&flv::audio_frame(&[3; 8], 70));
+        recorder.push(&audio);
         assert_eq!(rx.try_recv().unwrap().kind, PacketKind::Audio);
         recorder.push(&frame(true, 99));
         assert_eq!(rx.try_recv().unwrap().ts_ms, 99);

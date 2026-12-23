@@ -109,9 +109,17 @@ pub struct Headers {
     /// Cabecera de secuencia de cada pista de vídeo, por número de pista.
     pub video: Vec<MediaPacket>,
     pub audio: Option<MediaPacket>,
+    /// Cabecera de la pista de audio de VOD de Twitch (`flv::vod_audio_sequence_header`):
+    /// con ella, el reparto manda también la mezcla sin la música.
+    pub vod_audio: Option<MediaPacket>,
 }
 
 impl Headers {
+    /// Las cabeceras de códec (sin los metadatos), en el orden en que se envían.
+    fn codecs(&self) -> impl Iterator<Item = &MediaPacket> {
+        self.video.iter().chain(&self.audio).chain(&self.vod_audio)
+    }
+
     pub fn update(&mut self, pkt: &MediaPacket) {
         if !pkt.header {
             return;
@@ -218,6 +226,8 @@ pub struct Broadcaster {
     headers: Arc<Mutex<Headers>>,
     options: BroadcastOptions,
     request_keyframe: KeyframeRequester,
+    /// Manda la mezcla sin la música como pista de VOD (ver `Headers::vod_audio`).
+    vod_audio: bool,
 }
 
 impl Broadcaster {
@@ -228,8 +238,9 @@ impl Broadcaster {
         headers: Headers,
         request_keyframe: KeyframeRequester,
     ) -> Self {
-        let mut broadcaster =
-            Self { workers, outputs: Vec::new(), headers: Arc::new(Mutex::new(headers)), options, request_keyframe };
+        let vod_audio = headers.vod_audio.is_some();
+        let headers = Arc::new(Mutex::new(headers));
+        let mut broadcaster = Self { workers, outputs: Vec::new(), headers, options, request_keyframe, vod_audio };
         for dest in destinations {
             broadcaster.add(dest);
         }
@@ -261,7 +272,7 @@ impl Broadcaster {
             request_keyframe: self.request_keyframe.clone(),
         };
         // Un nombre con un byte nulo haría un pánico al crear el hilo.
-        let name = format!("midulive-rtmp-{}", dest.name).replace('\0', "");
+        let name = format!("escenaria-rtmp-{}", dest.name).replace('\0', "");
         let spawned = std::thread::Builder::new()
             .name(name)
             .spawn(move || {
@@ -326,7 +337,7 @@ impl Broadcaster {
     }
 
     /// Añade las cabeceras que aún no tiene: las que llegaron mientras se
-    /// instalaba (VideoToolbox no repite la de un códec que no cambia).
+    /// instalaba (el codificador no repite la de un códec que no cambia).
     pub fn adopt_headers(&self, headers: &Headers) {
         let missing: Vec<MediaPacket> = {
             let own = self.headers.lock();
@@ -349,10 +360,13 @@ impl Broadcaster {
         }
         let is_video_frame = pkt.kind == PacketKind::Video && !pkt.header;
         let is_audio_frame = pkt.kind == PacketKind::Audio && !pkt.header;
+        let vod_frame = (is_audio_frame && self.vod_audio && pkt.track == flv::CLEAN_AUDIO).then(|| flv::as_vod_audio(pkt));
         for out in &self.outputs {
-            if is_audio_frame && pkt.track != out.audio_track {
-                continue;
-            }
+            let pkt = match &vod_frame {
+                Some(vod) => vod,
+                None if is_audio_frame && pkt.track != out.audio_track => continue,
+                None => pkt,
+            };
             let mut delivery = out.status.delivery.lock();
             if delivery.state != DestState::Live {
                 continue;
@@ -424,7 +438,7 @@ impl Broadcaster {
             // siguiente paquete que entre irá detrás de la orden de resincronización.
             while out.rx.try_recv().is_ok() {}
             delivery.recovery.clear();
-            delivery.pending_headers = headers.video.iter().chain(&headers.audio).cloned().collect();
+            delivery.pending_headers = headers.codecs().cloned().collect();
             requested |= out.tx.try_send(Msg::Resync(cutoff_ms)).is_ok();
         }
         drop(headers);
@@ -620,7 +634,7 @@ impl Worker {
             self.status.set(DestState::Live);
             headers.clone()
         };
-        let all = headers.metadata.iter().chain(&headers.video).chain(&headers.audio);
+        let all = headers.metadata.iter().chain(headers.codecs());
         for pkt in all {
             client.queue_media(&flv::header_at_rate(pkt.clone(), self.audio_rate));
         }
@@ -985,5 +999,31 @@ mod tests {
         broadcaster.push(&key);
         assert!(matches!(rx.try_recv(), Ok(Msg::Packet(p)) if p.keyframe && !p.header && p.track == 42));
         assert!(status.delivery.lock().keyframes_due(now + Duration::from_secs(2)).is_empty());
+    }
+
+    #[test]
+    fn the_clean_mix_goes_out_only_as_the_vod_track() {
+        let clean = flv::audio_frame_track(&[5, 6], 40, flv::CLEAN_AUDIO);
+        let live = flv::audio_frame(&[1, 2], 40);
+        let received = |vod: bool| {
+            let (mut broadcaster, status, _) = output_with_one_slot();
+            let (tx, rx) = unbounded();
+            broadcaster.outputs[0] = Output { tx, rx: rx.clone(), status: status.clone(), stop: Arc::new(AtomicBool::new(false)), capacity: 64, audio_track: 0 };
+            broadcaster.vod_audio = vod;
+            status.set(DestState::Live);
+            broadcaster.push(&live);
+            broadcaster.push(&clean);
+            rx.try_iter()
+                .filter_map(|msg| if let Msg::Packet(p) = msg { Some(p.data.to_vec()) } else { None })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(received(false), [vec![0xAF, 1, 1, 2]], "sin pista de VOD, sólo el directo");
+        assert_eq!(received(true), [vec![0xAF, 1, 1, 2], vec![0x95, 1, b'm', b'p', b'4', b'a', 1, 5, 6]]);
+    }
+
+    #[test]
+    fn the_vod_header_is_among_the_codec_headers() {
+        let headers = Headers { vod_audio: Some(flv::vod_audio_sequence_header()), ..Headers::default() };
+        assert_eq!(headers.codecs().map(|h| h.data[0]).collect::<Vec<_>>(), [0x95]);
     }
 }

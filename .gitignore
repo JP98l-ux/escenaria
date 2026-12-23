@@ -1,5 +1,3 @@
 target
 dist
 .env.local
-.DS_Store
-.cloudflare/

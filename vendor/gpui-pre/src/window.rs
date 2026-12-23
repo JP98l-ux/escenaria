@@ -1146,6 +1146,7 @@ impl FrameIndex for PaintIndex {
             self.cursor_styles_index,
             self.accessed_element_states_index,
             self.tab_handle_index,
+            self.window_control_hitboxes_index,
         ]
     }
 
@@ -1168,6 +1169,11 @@ impl FrameIndex for PaintIndex {
                 new.accessed_element_states_index,
             ),
             tab_handle_index: at(self.tab_handle_index, old.tab_handle_index, new.tab_handle_index),
+            window_control_hitboxes_index: at(
+                self.window_control_hitboxes_index,
+                old.window_control_hitboxes_index,
+                new.window_control_hitboxes_index,
+            ),
             line_layout_index: self.line_layout_index.moved(&old.line_layout_index, &new.line_layout_index),
         }
     }
@@ -1183,6 +1189,8 @@ pub(crate) struct PaintIndex {
     cursor_styles_index: usize,
     accessed_element_states_index: usize,
     tab_handle_index: usize,
+    /// Midulive: las zonas de arrastre de la ventana también se reutilizan.
+    window_control_hitboxes_index: usize,
     line_layout_index: LineLayoutIndex,
 }
 
@@ -4468,6 +4476,7 @@ impl Window {
             cursor_styles_index: self.next_frame.cursor_styles.len(),
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
             tab_handle_index: self.next_frame.tab_stops.paint_index(),
+            window_control_hitboxes_index: self.next_frame.window_control_hitboxes.len(),
             line_layout_index: self.text_system.layout_index(),
         }
     }
@@ -4505,6 +4514,14 @@ impl Window {
                 ..range.end.accessed_element_states_index]
                 .iter()
                 .map(|(id, type_id)| (id.clone(), *type_id)),
+        );
+        // Midulive: sin esto, la barra de título de una vista cacheada pierde
+        // su zona de arrastre en cuanto se reutiliza y la ventana no se mueve.
+        self.next_frame.window_control_hitboxes.extend(
+            self.rendered_frame.window_control_hitboxes[range.start.window_control_hitboxes_index
+                ..range.end.window_control_hitboxes_index]
+                .iter()
+                .cloned(),
         );
         self.next_frame.tab_stops.replay(
             &self.rendered_frame.tab_stops.insertion_history

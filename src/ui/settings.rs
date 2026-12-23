@@ -1,10 +1,14 @@
 //! Ventana de ajustes: destinos de emisión, codificador, vídeo, audio y grabación.
 
+mod macro_keys;
+mod music;
+mod noise;
+
 use super::main_view::{MainView, on};
 use super::palette;
 use crate::i18n::tr;
 use crate::config::{
-    AUDIO_BITRATES, Canvas, Destination, EncoderKind, FRAME_RATES, H264Profile, MouseAction, Platform, RESOLUTIONS,
+    AUDIO_BITRATES, BindingAction, Canvas, Destination, EncoderKind, FRAME_RATES, H264Profile, Platform, RESOLUTIONS,
     RateControl,
     RecordCodec, RecordQuality, VERTICAL_RESOLUTIONS, YouTubeClient,
 };
@@ -40,6 +44,10 @@ pub struct SettingsView {
     youtube_client: [Entity<InputState>; 2],
     /// Idioma de los textos de ejemplo de los campos (se puede cambiar con Ajustes abierto).
     english: bool,
+    /// Campos de los atajos de las teclas de macros (se crean al pintar).
+    shortcut_inputs: Vec<macro_keys::ShortcutInput>,
+    /// Multistream Relay (pestaña Emisión).
+    relay: Entity<super::relay::RelayPanel>,
     _subs: Vec<Subscription>,
 }
 
@@ -142,6 +150,10 @@ impl SettingsView {
                     if m.mouse_learning {
                         m.learn_mouse_button(false, cx);
                     }
+                    if m.macro_learning != super::main_view::MacroLearning::Off {
+                        m.choose_macro_keyboard(false, cx);
+                    }
+                    m.engine.stop_mic_monitor();
                 })
             }),
         ];
@@ -211,6 +223,7 @@ impl SettingsView {
             }));
             state
         });
+        let relay = cx.new(|cx| super::relay::RelayPanel::new(main.clone(), config.relay.clone(), window, cx));
         let mut this = Self {
             main,
             tab: 0,
@@ -220,6 +233,8 @@ impl SettingsView {
             record_dir,
             youtube_client,
             english: crate::i18n::is_english(),
+            shortcut_inputs: Vec::new(),
+            relay,
             _subs: subs,
         };
         for dest in &config.destinations {
@@ -473,9 +488,9 @@ fn twitch_block(ix: usize, dest: &Destination, main: &Entity<MainView>, m: &Main
                 .child(Switch::new(("enhanced", ix)).small().checked(dest.enhanced).on_change(set_twitch(&main, id, TwitchOption::Enhanced))),
         )
         .child(hint(tr(
-            "Midulive codifica aquí las calidades que pide Twitch (en el Media Engine, sin CPU) y las envía juntas: \
+            "Escenaria codifica aquí las calidades que pide Twitch (en la GPU, sin cargar la CPU) y las envía juntas: \
              tus espectadores eligen calidad sin depender de la transcodificación de Twitch.",
-            "Midulive encodes the qualities Twitch asks for here (on the Media Engine, no CPU) and sends them \
+            "Escenaria encodes the qualities Twitch asks for here (on the GPU, without loading the CPU) and sends them \
              together: your viewers pick a quality without relying on Twitch transcoding.",
         )))
         .when(dest.enhanced, |el| {
@@ -725,13 +740,14 @@ impl SettingsView {
                 })),
                 cx,
             ))
+            .child(self.relay.clone())
             .child(
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .child(tr(
-                        "Las claves se guardan sólo en este Mac (archivo con permisos 600).",
-                        "Keys are stored only on this Mac (file with 600 permissions).",
+                        "Las claves se guardan sólo en este equipo, cifradas para tu usuario de Windows.",
+                        "Keys are stored only on this computer, encrypted for your Windows user.",
                     )),
             )
     }
@@ -1009,11 +1025,12 @@ impl SettingsView {
                 ),
                 cx,
             ))
+            .child(noise::noise_fields(main, &audio, cx))
             .child(field(
                 tr("Audio del sistema", "System audio"),
                 Some(tr(
-                    "Captura lo que suena en el Mac (requiere el permiso de grabación de pantalla). El audio de Midulive se excluye.",
-                    "Captures what plays on the Mac (needs the screen recording permission). Midulive's own audio is left out.",
+                    "Captura lo que suena en el equipo. El audio de Escenaria se excluye.",
+                    "Captures what plays on the computer. Escenaria's own audio is left out.",
                 )),
                 Switch::new("system-enabled").checked(audio.system_enabled).on_change(on(main, |m, on: &bool, _, cx| {
                     m.config.audio.system_enabled = *on;
@@ -1021,6 +1038,7 @@ impl SettingsView {
                 })),
                 cx,
             ))
+            .when(crate::engine::music::SUPPORTED, |el| el.child(music::music_fields(main, &audio, cx)))
     }
 
     fn record_tab(&self, cx: &mut Context<Self>) -> Div {
@@ -1152,7 +1170,7 @@ impl SettingsView {
         let theme = cx.theme();
         let rows = bindings.iter().map(|binding| {
             let button = binding.button;
-            let mut options: Vec<(String, (i64, MouseAction))> =
+            let mut options: Vec<(String, (i64, BindingAction))> =
                 mouse_actions(&scenes).into_iter().map(|(label, action)| (label, (button, action))).collect();
             if !options.iter().any(|(_, (_, a))| *a == binding.action) {
                 options.push((tr("Escena borrada (no hace nada)", "Deleted scene (does nothing)").into(), (button, binding.action)));
@@ -1179,10 +1197,8 @@ impl SettingsView {
                         ),
                 )
         });
-        let missing_permission = (learning || !bindings.is_empty()) && !::platform::input::has_permission();
         let language = m.config.ui.language;
         let languages = crate::i18n::Language::ALL.iter().map(|l| (l.label().to_string(), *l)).collect();
-        let hide_notifications = m.config.hide_notifications;
         v_flex()
             .child(
                 v_flex()
@@ -1196,19 +1212,7 @@ impl SettingsView {
                             .py_1p5()
                             .child(div().w(px(210.)).flex_none().text_sm().child(tr("Idioma", "Language")))
                             .child(choice("language", main, languages, language, false, |m, l, cx| m.set_language(l, cx))),
-                    )
-                    .child(field(
-                        tr("Ocultar las notificaciones", "Hide notifications"),
-                        Some(tr(
-                            "Los avisos de macOS no salen en el directo ni en las grabaciones al capturar la pantalla. Tú los sigues viendo.",
-                            "macOS notifications stay out of your stream and recordings when you capture the screen. You still see them.",
-                        )),
-                        Switch::new("hide-notifications").checked(hide_notifications).on_change(on(
-                            main,
-                            |m, on: &bool, _, cx| m.set_hide_notifications(*on, cx),
-                        )),
-                        cx,
-                    )),
+                    ),
             )
             .child(div().pb_1().text_sm().font_semibold().child(tr("Botones del ratón", "Mouse buttons")))
             .child(
@@ -1217,15 +1221,6 @@ impl SettingsView {
                     "Extra mouse buttons (the wheel and side buttons; never left or right) work even while you're in another app, and stop doing what they did there: back and forward in the browser, for example.",
                 )),
             )
-            .when(missing_permission, |el| {
-                el.child(notice(
-                    tr(
-                        "Falta el permiso de Accesibilidad: actívalo para Midulive en Ajustes del Sistema → Privacidad y seguridad → Accesibilidad.",
-                        "Accessibility permission missing: turn it on for Midulive in System Settings → Privacy & Security → Accessibility.",
-                    ),
-                    cx,
-                ))
-            })
             .when(bindings.is_empty() && !learning, |el| {
                 el.child(
                     div()
@@ -1262,10 +1257,11 @@ impl SettingsView {
                     )
                 }
             }))
+            .when(::platform::keyboard::SUPPORTED, |el| el.child(self.macro_keyboard_section(cx)))
     }
 }
 
-/// Nombre de un botón del ratón por su `buttonNumber` de macOS.
+/// Nombre de un botón del ratón por su número.
 fn mouse_button_name(button: i64) -> String {
     match button {
         2 => tr("Rueda (clic central)", "Wheel (middle click)").into(),
@@ -1277,21 +1273,29 @@ fn mouse_button_name(button: i64) -> String {
 
 /// Lo que puede hacer un botón del ratón. Emitir y grabar se quedan fuera: un
 /// clic sin querer no debe cortar un directo.
-fn mouse_actions(scenes: &[(u64, String)]) -> Vec<(String, MouseAction)> {
+fn mouse_actions(scenes: &[(u64, String)]) -> Vec<(String, BindingAction)> {
     let mut out = vec![
-        (tr("Escena siguiente", "Next scene").to_string(), MouseAction::NextScene),
-        (tr("Escena anterior", "Previous scene").into(), MouseAction::PreviousScene),
-        (tr("Volver a la escena de antes", "Back to the last scene").into(), MouseAction::LastScene),
+        (tr("Escena siguiente", "Next scene").to_string(), BindingAction::NextScene),
+        (tr("Escena anterior", "Previous scene").into(), BindingAction::PreviousScene),
+        (tr("Volver a la escena de antes", "Back to the last scene").into(), BindingAction::LastScene),
     ];
-    out.extend(scenes.iter().map(|(id, name)| (trf!("Ir a «{name}»", "Go to “{name}”"), MouseAction::Scene(*id))));
+    out.extend(scenes.iter().map(|(id, name)| (trf!("Ir a «{name}»", "Go to “{name}”"), BindingAction::Scene(*id))));
     out.extend([
-        (tr("Silenciar o activar el micrófono", "Mute or unmute the mic").into(), MouseAction::ToggleMic),
-        (tr("Silenciar o activar el audio del sistema", "Mute or unmute system audio").into(), MouseAction::ToggleSystemAudio),
+        (tr("Silenciar o activar el micrófono", "Mute or unmute the mic").into(), BindingAction::ToggleMic),
+        (tr("Silenciar o activar el audio del sistema", "Mute or unmute system audio").into(), BindingAction::ToggleSystemAudio),
+    ]);
+    if crate::engine::music::SUPPORTED {
+        out.push((
+            tr("Separar o devolver la música (grabación y VOD)", "Separate or restore music (recording and VOD)").into(),
+            BindingAction::ToggleMusicSplit,
+        ));
+    }
+    out.extend([
         (
             tr("Iniciar o pausar las cuentas atrás de la escena", "Start or pause the scene's countdowns").into(),
-            MouseAction::ToggleCountdowns,
+            BindingAction::ToggleCountdowns,
         ),
-        (tr("Quitar el mensaje destacado del chat", "Clear the highlighted chat message").into(), MouseAction::ClearChatHighlight),
+        (tr("Quitar el mensaje destacado del chat", "Clear the highlighted chat message").into(), BindingAction::ClearChatHighlight),
     ]);
     out
 }
@@ -1308,9 +1312,12 @@ thread_local! {
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
         RENDERS.with(|n| n.set(n.get() + 1));
+        if ::platform::keyboard::SUPPORTED {
+            self.sync_shortcut_inputs(window, cx);
+        }
         let body = match self.tab {
             0 => self.stream_tab(cx),
             1 => self.output_tab(cx),

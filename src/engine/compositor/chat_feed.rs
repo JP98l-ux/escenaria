@@ -8,9 +8,6 @@
 use super::*;
 use crate::config::{ChatBackground, ChatFeed, Platform};
 use crate::i18n::{is_english, tr};
-use platform::cg::Bitmap;
-use platform::consts::NSFontDescriptorSystemDesignMonospaced;
-use dispatch2::{DispatchQoS, GlobalQueueIdentifier};
 use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -74,7 +71,7 @@ impl Column {
 
 struct Row {
     message: ChatMessage,
-    image: Option<Arc<Bitmap>>,
+    image: Option<Arc<FeedBitmap>>,
 }
 
 impl Feed {
@@ -134,8 +131,8 @@ impl Feed {
         }
         let (tx, rx) = sync_channel(1);
         self.job = Some(rx);
-        DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(DispatchQoS::Utility)).exec_async(move || {
-            let _ = tx.send(objc2::rc::autoreleasepool(|_| build(style, size, &messages, live, shown, rows)));
+        spawn_feed_work(move || {
+            let _ = tx.send(build(style, size, &messages, live, shown, rows));
         });
     }
 
@@ -251,9 +248,7 @@ fn build(
             Some(i) => cache.swap_remove(i),
             None => {
                 let logo = if style.logos { logos.get(message.platform) } else { None };
-                let image = message_card(message, &style, width as f64, logo).and_then(|card| {
-                    Bitmap::draw(card.size.0 as usize, card.size.1 as usize, |ctx| paint_card(ctx, &card))
-                });
+                let image = message_card(message, &style, width as f64, logo).and_then(|card| card_bitmap(&card));
                 Row { message: message.clone(), image: image.map(Arc::new) }
             }
         };
@@ -280,8 +275,8 @@ fn build(
 }
 
 /// Una imagen con las de `rows`, la primera abajo del todo.
-fn stack(rows: &[(Arc<Bitmap>, usize)], width: usize, height: usize, gap: usize) -> Option<PixelBuffer> {
-    let pool = BufferPool::new(width as u32, height as u32, kCVPixelFormatType_32BGRA, ColorMatrix::Bt709)?;
+fn stack(rows: &[(Arc<FeedBitmap>, usize)], width: usize, height: usize, gap: usize) -> Option<PixelBuffer> {
+    let pool = BufferPool::new(width as u32, height as u32, platform::cv::format::BGRA, ColorMatrix::Bt709)?;
     let mut buffer = pool.next_mut()?;
     {
         let mut lock = buffer.lock()?;
@@ -304,7 +299,7 @@ fn stack(rows: &[(Arc<Bitmap>, usize)], width: usize, height: usize, gap: usize)
 
 /// Un mensaje: el logo de su plataforma, el nombre y el texto seguido, en líneas
 /// de como mucho `width` píxeles.
-fn message_card(message: &ChatMessage, style: &ChatFeed, width: f64, logo: Option<CFRetained<CGImage>>) -> Option<Card> {
+fn message_card(message: &ChatMessage, style: &ChatFeed, width: f64, logo: Option<CardBitmap>) -> Option<Card> {
     let chat = &message.content;
     let size = style.size as f64;
     // Un Super Chat lleva siempre su color.
@@ -323,13 +318,7 @@ fn message_card(message: &ChatMessage, style: &ChatFeed, width: f64, logo: Optio
         Some(_) => ((size * 0.5).round(), (size * 0.32).round()),
         None => (shadow.ceil(), (shadow * 0.75).ceil()),
     };
-    let design = match style.font {
-        CountdownFont::System => None,
-        CountdownFont::Mono => Some(NSFontDescriptorSystemDesignMonospaced()),
-        CountdownFont::Rounded => Some(NSFontDescriptorSystemDesignRounded()),
-        CountdownFont::Serif => Some(NSFontDescriptorSystemDesignSerif()),
-    };
-    let (font, bold) = (LineFont::system(size, false, design)?, LineFont::system(size, true, design)?);
+    let (font, bold) = feed_fonts(size, style.font)?;
     let name = line_block(chat.name.trim(), &bold, name_rgb);
     let logo_size = (size * 0.9).round();
     let name_x = if logo.is_some() { logo_size + (size * 0.3).round() } else { 0.0 };
@@ -349,9 +338,9 @@ fn message_card(message: &ChatMessage, style: &ChatFeed, width: f64, logo: Optio
     let fills = fill.map(|(rgb, alpha)| Fill::whole((w, h), rgb, alpha, style.bg_radius as f64));
     let mut card = Card { size: (w, h), fills: fills.into_iter().collect(), images: Vec::new(), texts: Vec::new(), shadow };
     // Centrados en la primera línea.
-    let at = |x: f64, height: f64| CGPoint::new(pad_x + x, h - pad_y - ((first - height) / 2.0).round() - height);
+    let at = |x: f64, height: f64| Point::new(pad_x + x, h - pad_y - ((first - height) / 2.0).round() - height);
     if let Some(logo) = logo {
-        let area = CGRect::new(at(0.0, logo_size), CGSize::new(logo_size, logo_size));
+        let area = Rect::new(at(0.0, logo_size), Size::new(logo_size, logo_size));
         card.images.push(CardImage::contained(logo, area));
     }
     card.texts.extend(name.map(|name| (name, at(name_x, name_h))));
@@ -361,10 +350,10 @@ fn message_card(message: &ChatMessage, style: &ChatFeed, width: f64, logo: Optio
 
 /// Los logos ya descodificados.
 #[derive(Default)]
-struct Logos(Vec<(Platform, Option<CFRetained<CGImage>>)>);
+struct Logos(Vec<(Platform, Option<CardBitmap>)>);
 
 impl Logos {
-    fn get(&mut self, platform: Platform) -> Option<CFRetained<CGImage>> {
+    fn get(&mut self, platform: Platform) -> Option<CardBitmap> {
         if let Some((_, logo)) = self.0.iter().find(|(p, _)| *p == platform) {
             return logo.clone();
         }
@@ -373,7 +362,7 @@ impl Logos {
             Platform::YouTube => include_bytes!("../../../resources/platforms/youtube.png"),
             _ => return None,
         };
-        let logo = platform::cg::decode_image(file);
+        let logo = decode_bitmap(file);
         self.0.push((platform, logo.clone()));
         logo
     }
@@ -429,7 +418,7 @@ mod tests {
     /// Una columna a partir de la anterior, en el mismo hilo.
     fn next(previous: Option<Column>, style: &ChatFeed, messages: &[ChatMessage], live: bool) -> Column {
         let (shown, rows) = previous.map_or((None, Vec::new()), |c| (Some((c.keys, c.sample)), c.rows));
-        objc2::rc::autoreleasepool(|_| build(style.clone(), (400, 300), messages, live, shown, rows))
+        autorelease(|| build(style.clone(), (400, 300), messages, live, shown, rows))
     }
 
     #[test]
@@ -535,15 +524,15 @@ mod tests {
         assert!(!feed.update(&more, true, false));
     }
 
-    /// `MIDULIVE_CHAT_PNG=/carpeta cargo test -- --ignored chat_feed_png`: guarda cada estilo para verlo
+    /// `ESCENARIA_CHAT_PNG=/carpeta cargo test -- --ignored chat_feed_png`: guarda cada estilo para verlo
     /// y mide lo que cuesta preparar la columna.
     #[test]
     #[ignore]
     fn chat_feed_png() {
-        let dir = std::env::var("MIDULIVE_CHAT_PNG").expect("MIDULIVE_CHAT_PNG");
+        let dir = std::env::var("ESCENARIA_CHAT_PNG").expect("ESCENARIA_CHAT_PNG");
         for (name, preset) in ChatFeed::PRESETS {
             let style = ChatFeed::default().with_preset(preset);
-            let column = objc2::rc::autoreleasepool(|_| build(style.clone(), (538, 648), &[], false, None, Vec::new()));
+            let column = build(style.clone(), (538, 648), &[], false, None, Vec::new());
             platform::ci::write_png(column.buffer.as_ref().unwrap(), &format!("{dir}/{name}.png")).unwrap();
         }
         let style = ChatFeed::default();

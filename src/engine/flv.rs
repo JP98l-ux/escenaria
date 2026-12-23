@@ -30,7 +30,7 @@ pub struct MediaPacket {
     /// Cabecera de secuencia (SPS/PPS, AudioSpecificConfig) o metadatos.
     pub header: bool,
     /// Pista de vídeo (Enhanced RTMP multipista). La 0 es la de siempre.
-    /// En el audio, su frecuencia (ver `audio_track`).
+    /// En el audio, su frecuencia (ver `audio_track`) o `CLEAN_AUDIO`.
     pub track: u8,
 }
 
@@ -255,7 +255,7 @@ pub fn metadata_body(info: &StreamInfo) -> Vec<u8> {
         ("audiosamplesize".into(), Amf::Number(16.0)),
         ("stereo".into(), Amf::Bool(true)),
         ("audiocodecid".into(), Amf::Number(10.0)),
-        ("encoder".into(), Amf::str("Midulive")),
+        ("encoder".into(), Amf::str("Escenaria")),
     ])
     .encode(&mut body);
     body
@@ -307,7 +307,7 @@ pub fn video_frame(nalus: &[u8], keyframe: bool, ts_ms: u32, cts_ms: i32, hevc: 
 
 /// Rellena el payload directamente en el paquete que compartirán todos los destinos.
 /// `fill` debe añadir exactamente `len` bytes al final del cuerpo (sin rellenarlo
-/// antes con ceros: se copia una sola vez desde VideoToolbox).
+/// antes con ceros: se copia una sola vez desde el codificador).
 pub fn video_frame_track(
     len: usize,
     keyframe: bool,
@@ -406,6 +406,41 @@ pub fn audio_frame_track(aac: &[u8], ts_ms: u32, track: u8) -> MediaPacket {
     MediaPacket { kind: PacketKind::Audio, ts_ms, data: body.into(), keyframe: false, header: false, track }
 }
 
+/// Marca (en `MediaPacket::track`) del audio sin la música separada, a 48 kHz:
+/// lo que guardan la grabación y la pista de VOD de Twitch. No coincide con
+/// ninguna frecuencia de `audio_track`, así que los destinos normales lo ignoran.
+pub const CLEAN_AUDIO: u8 = 0x80;
+
+/// Pista de la conexión (Enhanced RTMP multipista) con el audio del VOD de
+/// Twitch: la siguiente a la única del directo, como hace OBS.
+const VOD_AUDIO_TRACK: u8 = 1;
+const AUDIO_EX_HEADER: u8 = 9 << 4;
+const AUDIO_PACKET_MULTITRACK: u8 = 5;
+const AUDIO_SEQUENCE_START: u8 = 0;
+const AUDIO_CODED_FRAMES: u8 = 1;
+
+fn vod_audio_body(packet_type: u8, payload: &[u8]) -> Bytes {
+    let mut body = Vec::with_capacity(payload.len() + 7);
+    body.push(AUDIO_EX_HEADER | AUDIO_PACKET_MULTITRACK);
+    body.push(ONE_TRACK | packet_type);
+    body.extend_from_slice(b"mp4a");
+    body.push(VOD_AUDIO_TRACK);
+    body.extend_from_slice(payload);
+    body.into()
+}
+
+/// Cabecera AAC de la pista de VOD (Enhanced RTMP multipista).
+pub fn vod_audio_sequence_header() -> MediaPacket {
+    let data = vod_audio_body(AUDIO_SEQUENCE_START, &AAC_LC_48K_STEREO_ASC);
+    MediaPacket { kind: PacketKind::Audio, ts_ms: 0, data, keyframe: false, header: true, track: CLEAN_AUDIO }
+}
+
+/// Un frame de `CLEAN_AUDIO` (FLV clásico) como frame de la pista de VOD.
+pub fn as_vod_audio(pkt: &MediaPacket) -> MediaPacket {
+    let aac = pkt.data.get(2..).unwrap_or_default();
+    MediaPacket { data: vod_audio_body(AUDIO_CODED_FRAMES, aac), ..pkt.clone() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,6 +480,21 @@ mod tests {
         assert_eq!(&pkt.data[..5], &[0x17, 1, 0, 0, 0]);
         let pkt = video_frame(&[0, 0, 0, 1, 0x41], false, 80, 33, false);
         assert_eq!(&pkt.data[..5], &[0x27, 1, 0, 0, 33]);
+    }
+
+    /// Como `flv_packet_audio_ex` de OBS con `idx > 0`: ex-header | multitrack,
+    /// una pista | tipo de paquete, «mp4a», id de pista y el payload.
+    #[test]
+    fn vod_audio_layout() {
+        let header = vod_audio_sequence_header();
+        assert!(header.header && header.kind == PacketKind::Audio);
+        assert_eq!(&header.data[..], &[0x95, 0x00, b'm', b'p', b'4', b'a', 1, 0x11, 0x90]);
+        let clean = audio_frame_track(&[7, 8], 120, CLEAN_AUDIO);
+        let vod = as_vod_audio(&clean);
+        assert_eq!(&vod.data[..], &[0x95, 0x01, b'm', b'p', b'4', b'a', 1, 7, 8]);
+        assert_eq!((vod.ts_ms, vod.track, vod.header), (120, CLEAN_AUDIO, false));
+        assert_ne!(CLEAN_AUDIO, audio_track(48_000));
+        assert_ne!(CLEAN_AUDIO, audio_track(44_100));
     }
 
     /// Formato multipista de la especificación Enhanced RTMP v2 (github.com/veovera/enhanced-rtmp).

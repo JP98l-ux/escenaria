@@ -8,6 +8,8 @@ mod history;
 mod main_view;
 mod measured;
 mod meters;
+mod preview_paint;
+mod relay;
 mod settings;
 mod chat;
 mod live_panel;
@@ -25,7 +27,7 @@ use gpui_kit::*;
 use std::borrow::Cow;
 
 actions!(
-    midulive,
+    escenaria,
     [
         Quit, ShowAbout, OpenSettings, ToggleStream, ToggleRecord, DeleteSelected, NudgeLeft, NudgeRight, NudgeUp, NudgeDown,
         Scene1, Scene2, Scene3, Scene4, Scene5, Scene6, Scene7, Scene8, Scene9, Undo, Redo, CopyItem, PasteItem,
@@ -75,40 +77,40 @@ pub enum AppIcon {
 impl AppIcon {
     fn path(self) -> &'static str {
         match self {
-            AppIcon::Monitor => "midulive/monitor.svg",
-            AppIcon::Window => "midulive/window.svg",
-            AppIcon::Camera => "midulive/camera.svg",
-            AppIcon::Image => "midulive/image.svg",
-            AppIcon::Type => "midulive/type.svg",
-            AppIcon::Lock => "midulive/lock.svg",
-            AppIcon::Unlock => "midulive/unlock.svg",
-            AppIcon::Volume => "midulive/volume.svg",
-            AppIcon::VolumeOff => "midulive/volume-off.svg",
-            AppIcon::MicOff => "midulive/mic-off.svg",
-            AppIcon::Radio => "midulive/radio.svg",
-            AppIcon::Record => "midulive/record.svg",
-            AppIcon::Pencil => "midulive/pencil.svg",
-            AppIcon::Layers => "midulive/layers.svg",
-            AppIcon::Timer => "midulive/timer.svg",
-            AppIcon::Play => "midulive/play.svg",
-            AppIcon::Pause => "midulive/pause.svg",
-            AppIcon::RotateCcw => "midulive/rotate-ccw.svg",
-            AppIcon::Film => "midulive/film.svg",
-            AppIcon::MessageSquare => "midulive/message-square.svg",
-            AppIcon::MessagesSquare => "midulive/messages-square.svg",
-            AppIcon::Send => "midulive/send.svg",
-            AppIcon::LogIn => "midulive/log-in.svg",
-            AppIcon::Wrench => "midulive/wrench.svg",
-            AppIcon::BadgeCheck => "midulive/badge-check.svg",
-            AppIcon::MonitorUp => "midulive/monitor-up.svg",
-            AppIcon::Blend => "midulive/blend.svg",
-            AppIcon::Smartphone => "midulive/smartphone.svg",
-            AppIcon::Megaphone => "midulive/megaphone.svg",
-            AppIcon::Gift => "midulive/gift.svg",
-            AppIcon::Users => "midulive/users.svg",
-            AppIcon::Flame => "midulive/flame.svg",
-            AppIcon::Sparkles => "midulive/sparkles.svg",
-            AppIcon::Star => "midulive/star.svg",
+            AppIcon::Monitor => "escenaria/monitor.svg",
+            AppIcon::Window => "escenaria/window.svg",
+            AppIcon::Camera => "escenaria/camera.svg",
+            AppIcon::Image => "escenaria/image.svg",
+            AppIcon::Type => "escenaria/type.svg",
+            AppIcon::Lock => "escenaria/lock.svg",
+            AppIcon::Unlock => "escenaria/unlock.svg",
+            AppIcon::Volume => "escenaria/volume.svg",
+            AppIcon::VolumeOff => "escenaria/volume-off.svg",
+            AppIcon::MicOff => "escenaria/mic-off.svg",
+            AppIcon::Radio => "escenaria/radio.svg",
+            AppIcon::Record => "escenaria/record.svg",
+            AppIcon::Pencil => "escenaria/pencil.svg",
+            AppIcon::Layers => "escenaria/layers.svg",
+            AppIcon::Timer => "escenaria/timer.svg",
+            AppIcon::Play => "escenaria/play.svg",
+            AppIcon::Pause => "escenaria/pause.svg",
+            AppIcon::RotateCcw => "escenaria/rotate-ccw.svg",
+            AppIcon::Film => "escenaria/film.svg",
+            AppIcon::MessageSquare => "escenaria/message-square.svg",
+            AppIcon::MessagesSquare => "escenaria/messages-square.svg",
+            AppIcon::Send => "escenaria/send.svg",
+            AppIcon::LogIn => "escenaria/log-in.svg",
+            AppIcon::Wrench => "escenaria/wrench.svg",
+            AppIcon::BadgeCheck => "escenaria/badge-check.svg",
+            AppIcon::MonitorUp => "escenaria/monitor-up.svg",
+            AppIcon::Blend => "escenaria/blend.svg",
+            AppIcon::Smartphone => "escenaria/smartphone.svg",
+            AppIcon::Megaphone => "escenaria/megaphone.svg",
+            AppIcon::Gift => "escenaria/gift.svg",
+            AppIcon::Users => "escenaria/users.svg",
+            AppIcon::Flame => "escenaria/flame.svg",
+            AppIcon::Sparkles => "escenaria/sparkles.svg",
+            AppIcon::Star => "escenaria/star.svg",
         }
     }
 
@@ -119,7 +121,7 @@ impl AppIcon {
 
 macro_rules! embedded_icons {
     ($($name:literal),* $(,)?) => {
-        &[$((concat!("midulive/", $name, ".svg"),
+        &[$((concat!("escenaria/", $name, ".svg"),
             include_bytes!(concat!("../../resources/icons/", $name, ".svg")) as &[u8])),*]
     };
 }
@@ -134,12 +136,12 @@ const ICONS: &[(&str, &[u8])] = embedded_icons![
 /// Logos oficiales a color (Simple Icons, CC0). Se pintan con `img()`, que
 /// respeta los colores del SVG; `svg()` sólo admite un color.
 const PLATFORM_LOGOS: &[(&str, &[u8])] = &[
-    ("midulive/platforms/youtube.svg", include_bytes!("../../resources/platforms/youtube.svg")),
-    ("midulive/platforms/twitch.svg", include_bytes!("../../resources/platforms/twitch.svg")),
-    ("midulive/platforms/kick.svg", include_bytes!("../../resources/platforms/kick.svg")),
-    ("midulive/platforms/instagram.svg", include_bytes!("../../resources/platforms/instagram.svg")),
-    ("midulive/platforms/tiktok.svg", include_bytes!("../../resources/platforms/tiktok.svg")),
-    ("midulive/platforms/x.svg", include_bytes!("../../resources/platforms/x.svg")),
+    ("escenaria/platforms/youtube.svg", include_bytes!("../../resources/platforms/youtube.svg")),
+    ("escenaria/platforms/twitch.svg", include_bytes!("../../resources/platforms/twitch.svg")),
+    ("escenaria/platforms/kick.svg", include_bytes!("../../resources/platforms/kick.svg")),
+    ("escenaria/platforms/instagram.svg", include_bytes!("../../resources/platforms/instagram.svg")),
+    ("escenaria/platforms/tiktok.svg", include_bytes!("../../resources/platforms/tiktok.svg")),
+    ("escenaria/platforms/x.svg", include_bytes!("../../resources/platforms/x.svg")),
 ];
 
 /// Morado de Twitch.
@@ -148,7 +150,7 @@ pub const TWITCH_PURPLE: u32 = 0x9146FF;
 /// Logo de Twitch de un solo color (el del texto), como los demás iconos: el
 /// contorno con los ojos (el logo a color, como máscara, sale macizo).
 pub fn twitch_glyph() -> Icon {
-    Icon::default().path("midulive/twitch.svg")
+    Icon::default().path("escenaria/twitch.svg")
 }
 
 /// Logo de la plataforma a 18 px. RTMP personalizado usa un icono genérico.
@@ -158,12 +160,12 @@ pub fn platform_logo(platform: Platform, muted: Hsla) -> AnyElement {
 
 pub fn platform_logo_sized(platform: Platform, size: f32, muted: Hsla) -> AnyElement {
     let path = match platform {
-        Platform::YouTube => "midulive/platforms/youtube.svg",
-        Platform::Twitch => "midulive/platforms/twitch.svg",
-        Platform::Kick => "midulive/platforms/kick.svg",
-        Platform::Instagram => "midulive/platforms/instagram.svg",
-        Platform::TikTok => "midulive/platforms/tiktok.svg",
-        Platform::X => "midulive/platforms/x.svg",
+        Platform::YouTube => "escenaria/platforms/youtube.svg",
+        Platform::Twitch => "escenaria/platforms/twitch.svg",
+        Platform::Kick => "escenaria/platforms/kick.svg",
+        Platform::Instagram => "escenaria/platforms/instagram.svg",
+        Platform::TikTok => "escenaria/platforms/tiktok.svg",
+        Platform::X => "escenaria/platforms/x.svg",
         Platform::Custom => {
             return div()
                 .flex()
@@ -268,48 +270,48 @@ fn apply_theme(cx: &mut App) {
 
 fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("cmd-,", OpenSettings, None),
-        KeyBinding::new("cmd-shift-s", ToggleStream, None),
-        KeyBinding::new("cmd-shift-r", ToggleRecord, None),
-        KeyBinding::new("cmd-1", Scene1, None),
-        KeyBinding::new("cmd-2", Scene2, None),
-        KeyBinding::new("cmd-3", Scene3, None),
-        KeyBinding::new("cmd-4", Scene4, None),
-        KeyBinding::new("cmd-5", Scene5, None),
-        KeyBinding::new("cmd-6", Scene6, None),
-        KeyBinding::new("cmd-7", Scene7, None),
-        KeyBinding::new("cmd-8", Scene8, None),
-        KeyBinding::new("cmd-9", Scene9, None),
-        // En teclados donde «+» va con mayúsculas, ⌘= también agranda.
-        KeyBinding::new("cmd-+", ChatZoomIn, None),
-        KeyBinding::new("cmd-=", ChatZoomIn, None),
-        KeyBinding::new("cmd--", ChatZoomOut, None),
-        KeyBinding::new("backspace", DeleteSelected, Some("Midulive")),
-        KeyBinding::new("delete", DeleteSelected, Some("Midulive")),
-        KeyBinding::new("left", NudgeLeft, Some("Midulive")),
-        KeyBinding::new("right", NudgeRight, Some("Midulive")),
-        KeyBinding::new("up", NudgeUp, Some("Midulive")),
-        KeyBinding::new("down", NudgeDown, Some("Midulive")),
+        KeyBinding::new("ctrl-q", Quit, None),
+        KeyBinding::new("ctrl-,", OpenSettings, None),
+        KeyBinding::new("ctrl-shift-s", ToggleStream, None),
+        KeyBinding::new("ctrl-shift-r", ToggleRecord, None),
+        KeyBinding::new("ctrl-1", Scene1, None),
+        KeyBinding::new("ctrl-2", Scene2, None),
+        KeyBinding::new("ctrl-3", Scene3, None),
+        KeyBinding::new("ctrl-4", Scene4, None),
+        KeyBinding::new("ctrl-5", Scene5, None),
+        KeyBinding::new("ctrl-6", Scene6, None),
+        KeyBinding::new("ctrl-7", Scene7, None),
+        KeyBinding::new("ctrl-8", Scene8, None),
+        KeyBinding::new("ctrl-9", Scene9, None),
+        // En teclados donde «+» va con mayúsculas, Ctrl+= también agranda.
+        KeyBinding::new("ctrl-+", ChatZoomIn, None),
+        KeyBinding::new("ctrl-=", ChatZoomIn, None),
+        KeyBinding::new("ctrl--", ChatZoomOut, None),
+        KeyBinding::new("backspace", DeleteSelected, Some("Escenaria")),
+        KeyBinding::new("delete", DeleteSelected, Some("Escenaria")),
+        KeyBinding::new("left", NudgeLeft, Some("Escenaria")),
+        KeyBinding::new("right", NudgeRight, Some("Escenaria")),
+        KeyBinding::new("up", NudgeUp, Some("Escenaria")),
+        KeyBinding::new("down", NudgeDown, Some("Escenaria")),
         // En el contexto de la ventana principal: dentro de un campo de texto
         // ganan los atajos propios del campo (deshacer texto, copiar texto).
-        KeyBinding::new("cmd-z", Undo, Some("Midulive")),
-        KeyBinding::new("cmd-shift-z", Redo, Some("Midulive")),
-        KeyBinding::new("cmd-y", Redo, Some("Midulive")),
-        KeyBinding::new("cmd-c", CopyItem, Some("Midulive")),
-        KeyBinding::new("cmd-v", PasteItem, Some("Midulive")),
+        KeyBinding::new("ctrl-z", Undo, Some("Escenaria")),
+        KeyBinding::new("ctrl-shift-z", Redo, Some("Escenaria")),
+        KeyBinding::new("ctrl-y", Redo, Some("Escenaria")),
+        KeyBinding::new("ctrl-c", CopyItem, Some("Escenaria")),
+        KeyBinding::new("ctrl-v", PasteItem, Some("Escenaria")),
     ]);
 }
 
 /// Menús de la app, en el idioma actual (se rehacen al cambiarlo).
 pub fn set_menus(cx: &mut App) {
     cx.set_menus([
-        Menu::new("Midulive").items([
-            MenuItem::action(tr("Acerca de Midulive", "About Midulive"), ShowAbout),
+        Menu::new("Escenaria").items([
+            MenuItem::action(tr("Acerca de Escenaria", "About Escenaria"), ShowAbout),
             MenuItem::separator(),
             MenuItem::action(tr("Ajustes…", "Settings…"), OpenSettings),
             MenuItem::separator(),
-            MenuItem::action(tr("Salir de Midulive", "Quit Midulive"), Quit),
+            MenuItem::action(tr("Salir de Escenaria", "Quit Escenaria"), Quit),
         ]),
         Menu::new(tr("Edición", "Edit")).items([
             MenuItem::action(tr("Deshacer", "Undo"), Undo),

@@ -5,11 +5,22 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub(crate) mod secret;
+mod shortcut;
+
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 static NEXT_SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub fn next_save_seq() -> u64 {
     NEXT_SAVE_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Crea (o trunca) un archivo que sólo puede leer el usuario: guarda claves de emisión.
+///
+/// La carpeta de datos del usuario (`%APPDATA%`) ya hereda permisos
+/// sólo para él, y los secretos van cifrados con DPAPI (ver `secret`).
+fn open_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(path)
 }
 
 pub fn new_id() -> u64 {
@@ -173,11 +184,12 @@ pub struct Destination {
     pub name: String,
     pub enabled: bool,
     pub server: String,
+    #[serde(with = "secret")]
     pub key: String,
     /// Lienzo que recibe (sólo cuenta con el lienzo vertical activado).
     #[serde(default)]
     pub canvas: Canvas,
-    /// Twitch Enhanced Broadcasting: Midulive codifica las calidades que pide
+    /// Twitch Enhanced Broadcasting: Escenaria codifica las calidades que pide
     /// Twitch y las envía juntas por una sola conexión.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub enhanced: bool,
@@ -242,9 +254,9 @@ impl Destination {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EncoderKind {
-    /// H.264 por hardware (VideoToolbox, Apple Silicon / Intel QSV).
+    /// H.264 por hardware (NVENC, AMF o Quick Sync, vía Media Foundation).
     H264Hardware,
-    /// H.264 por software (VideoToolbox, sin aceleración).
+    /// H.264 por software (Media Foundation, sin aceleración).
     H264Software,
     /// HEVC por hardware (Enhanced RTMP; sólo algunas plataformas).
     HevcHardware,
@@ -256,9 +268,9 @@ impl EncoderKind {
 
     pub fn label(self) -> &'static str {
         match self {
-            EncoderKind::H264Hardware => "Apple VT H.264 (hardware)",
-            EncoderKind::H264Software => "Apple VT H.264 (software)",
-            EncoderKind::HevcHardware => "Apple VT HEVC (hardware, Enhanced RTMP)",
+            EncoderKind::H264Hardware => "Media Foundation H.264 (hardware)",
+            EncoderKind::H264Software => "Media Foundation H.264 (software)",
+            EncoderKind::HevcHardware => "Media Foundation HEVC (hardware, Enhanced RTMP)",
         }
     }
 
@@ -326,10 +338,10 @@ impl RecordQuality {
         }
     }
 
-    /// Calidad constante de VideoToolbox (`kVTCompressionPropertyKey_Quality`, 0..1)
+    /// Calidad constante del codificador (0..1)
     /// para grabación local: mantiene QP bajo desde el primer fotograma clave.
     /// `None` cuando reutiliza el codificador de emisión.
-    pub fn vt_quality(self) -> Option<f32> {
+    pub fn constant_quality(self) -> Option<f32> {
         match self {
             RecordQuality::SameAsStream => None,
             RecordQuality::High => Some(0.84),
@@ -548,9 +560,44 @@ pub struct AudioSettings {
     /// Filtro de graves y compresor en el micrófono (evitan los golpes de aire
     /// y que la voz sature al acercarse o subir el tono).
     pub voice_processing: bool,
+    /// Supresión de ruido (RNNoise) en el micrófono: quita ventilador, teclado
+    /// y zumbido. Desactivada de serie: con mucho ruido la voz puede sonar metálica.
+    pub noise_suppression: bool,
+    /// Puerta de ruido: silencia el micrófono mientras no se habla.
+    pub noise_gate: bool,
+    /// Umbral de apertura de la puerta en dBFS (se acota al aplicarlo).
+    pub noise_gate_threshold_db: f32,
     pub system_enabled: bool,
     pub system_volume: f32,
     pub system_muted: bool,
+    /// Separa la música (`music_app`) del audio del sistema: suena en el
+    /// directo, pero no en la grabación ni en el VOD de Twitch (ver `engine::music`).
+    pub music_split: bool,
+    /// Ejecutable del programa de música (p. ej. `Spotify.exe`).
+    pub music_app: String,
+}
+
+/// Programa de música que se separa si no se elige otro.
+pub const DEFAULT_MUSIC_APP: &str = "Spotify.exe";
+const MUSIC_APP_MAX_LEN: usize = 64;
+
+/// Nombre de ejecutable aceptable: `algo.exe` sin rutas ni caracteres raros
+/// (sólo se compara con los procesos abiertos, nunca se ejecuta).
+pub fn is_valid_music_app(name: &str) -> bool {
+    if name.len() > MUSIC_APP_MAX_LEN {
+        return false;
+    }
+    let Some(stem) = name.strip_suffix(".exe").or_else(|| name.strip_suffix(".EXE")) else {
+        return false;
+    };
+    !stem.trim().is_empty() && stem.chars().all(|c| c.is_alphanumeric() || " ._-()".contains(c))
+}
+
+impl AudioSettings {
+    /// El programa que hay que separar ahora, si la separación está activa.
+    pub fn separated_music_app(&self) -> Option<&str> {
+        (crate::engine::music::SUPPORTED && self.music_split).then_some(self.music_app.as_str())
+    }
 }
 
 impl Default for AudioSettings {
@@ -561,11 +608,16 @@ impl Default for AudioSettings {
             mic_volume: 1.0,
             mic_muted: false,
             voice_processing: true,
+            noise_suppression: false,
+            noise_gate: false,
+            noise_gate_threshold_db: crate::engine::noise::GATE_DEFAULT_DB,
             // Desactivado de serie: requiere el permiso de grabación de pantalla y
             // es mejor pedirlo cuando el usuario lo activa, no al primer arranque.
             system_enabled: false,
             system_volume: 1.0,
             system_muted: false,
+            music_split: false,
+            music_app: DEFAULT_MUSIC_APP.to_string(),
         }
     }
 }
@@ -836,7 +888,14 @@ pub enum SourceKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         uuid: Option<String>,
     },
-    Window { window_id: u32, title: String },
+    Window {
+        window_id: u32,
+        title: String,
+        /// App dueña de la ventana. El sistema reutiliza los ids: sin comprobarla,
+        /// tras reiniciar se podría emitir una ventana distinta de la elegida.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        app: String,
+    },
     Camera { device_id: String },
     Image { path: String },
     /// Archivo de vídeo; su audio entra en la mezcla salvo que esté silenciado.
@@ -890,19 +949,27 @@ impl BrowserSource {
         if url.is_empty() {
             return None;
         }
-        if url.starts_with('/') || url.starts_with('~') {
+        // En Windows también `C:\…`, que `Path` reconoce como absoluta.
+        if url.starts_with('/') || url.starts_with('~') || std::path::Path::new(url).is_absolute() {
             let path = if let Some(rest) = url.strip_prefix("~/") {
                 dirs::home_dir()?.join(rest).to_string_lossy().to_string()
             } else {
                 url.to_string()
             };
-            return Some(format!("file://{path}"));
+            return Some(file_url(&path));
         }
         if url.contains("://") || url.starts_with("about:") || url.starts_with("data:") {
             return Some(url.to_string());
         }
         Some(format!("https://{url}"))
     }
+}
+
+/// `file://` de una ruta absoluta. Las de Windows (`C:\x`) llevan la barra
+/// inicial extra y separadores `/` (`file:///C:/x`).
+fn file_url(path: &str) -> String {
+    let path = path.replace('\\', "/") ;
+    if path.starts_with('/') { format!("file://{path}") } else { format!("file:///{path}") }
 }
 
 /// Forma de la máscara de una fuente.
@@ -926,15 +993,10 @@ impl Mask {
     }
 }
 
-/// Efectos de las fuentes con imagen: quitar el fondo (cámara), máscara,
-/// borde y sombra. Se aplican en la GPU al componer.
+/// Efectos de las fuentes con imagen: máscara, borde y sombra. Se aplican en la GPU al componer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Effects {
-    /// Recorta a la persona con Vision (sin croma).
-    pub remove_background: bool,
-    /// Recorte más ligero: la mitad de CPU a cambio de bordes algo peores.
-    pub fast_cutout: bool,
     pub mask: Mask,
     /// Radio de las esquinas redondeadas, en píxeles de lienzo.
     pub radius: f32,
@@ -947,8 +1009,6 @@ pub struct Effects {
 impl Default for Effects {
     fn default() -> Self {
         Self {
-            remove_background: false,
-            fast_cutout: false,
             mask: Mask::None,
             radius: 32.0,
             border_width: 0.0,
@@ -1269,11 +1329,6 @@ impl SourceKind {
                 | SourceKind::Video { .. }
                 | SourceKind::Browser(_)
         )
-    }
-
-    /// Quitar el fondo sólo tiene sentido con una persona delante de la cámara.
-    pub fn supports_background_removal(&self) -> bool {
-        matches!(self, SourceKind::Camera { .. } | SourceKind::Video { .. })
     }
 
     pub fn type_label(&self) -> &'static str {
@@ -1643,25 +1698,62 @@ pub struct Config {
     pub youtube: Option<YouTubeAccount>,
     /// Cliente OAuth de Google con el que se inicia sesión en YouTube.
     pub youtube_client: YouTubeClient,
+    /// Servidor de Multistream Relay (Ajustes → Emisión). Vacío: sin relay.
+    pub relay: crate::relay::RelayServer,
     /// Botones extra del ratón asignados en Ajustes → Ratón. Funcionan aunque
-    /// la app esté en segundo plano (con el permiso de Accesibilidad).
+    /// la app esté en segundo plano.
     pub mouse_buttons: Vec<MouseBinding>,
-    /// Los avisos de macOS no salen en las capturas de pantalla ni en el audio
-    /// del sistema (Ajustes → General). Activado por defecto.
-    pub hide_notifications: bool,
+    /// Teclado de macros elegido en Ajustes → General.
+    pub macro_keyboard: MacroKeyboard,
 }
 
 /// Un botón extra del ratón y lo que hace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MouseBinding {
-    /// `buttonNumber` de macOS: 2 es la rueda, 3 y 4 los laterales.
+    /// Número de botón: 2 es la rueda, 3 y 4 los laterales.
     pub button: i64,
-    pub action: MouseAction,
+    pub action: BindingAction,
 }
 
+/// Teclado de macros: un segundo teclado cuyas teclas lanzan acciones.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MacroKeyboard {
+    /// Ruta del dispositivo en Windows; `None` hasta que se elige.
+    pub device: Option<String>,
+    pub keys: Vec<MacroKeyBinding>,
+}
+
+/// Una tecla del teclado de macros y lo que hace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacroKeyBinding {
+    pub key: MacroKey,
+    pub action: BindingAction,
+}
+
+/// Tecla física por scan code (no cambia con la distribución ni con Bloq Num).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MacroKey {
+    pub scan_code: u16,
+    pub extended: bool,
+}
+
+impl From<::platform::keyboard::KeyCode> for MacroKey {
+    fn from(code: ::platform::keyboard::KeyCode) -> Self {
+        Self { scan_code: code.scan_code, extended: code.extended }
+    }
+}
+
+impl From<MacroKey> for ::platform::keyboard::KeyCode {
+    fn from(key: MacroKey) -> Self {
+        Self { scan_code: key.scan_code, extended: key.extended }
+    }
+}
+
+/// Lo que hace un botón del ratón o una tecla del teclado de macros.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum MouseAction {
+pub enum BindingAction {
     NextScene,
     PreviousScene,
     /// La escena que estaba en pantalla antes de la actual: pulsando otra vez, se alterna.
@@ -1670,9 +1762,16 @@ pub enum MouseAction {
     Scene(u64),
     ToggleMic,
     ToggleSystemAudio,
+    /// Separa la música del audio del sistema o la devuelve (ver `AudioSettings::music_split`).
+    ToggleMusicSplit,
     /// Inicia o pausa las cuentas atrás de la escena activa.
     ToggleCountdowns,
     ClearChatHighlight,
+    /// Sólo en el teclado de macros: un clic sin querer no debe cortar un directo.
+    ToggleStream,
+    ToggleRecord,
+    /// Sólo en el teclado de macros (Windows): envía el atajo a la app con el foco.
+    SendShortcut(#[serde(with = "shortcut")] ::platform::keyboard::Shortcut),
 }
 
 /// Cliente OAuth «App de escritorio» de Google Cloud, pegado en Ajustes → Emisión.
@@ -1680,6 +1779,7 @@ pub enum MouseAction {
 #[serde(default)]
 pub struct YouTubeClient {
     pub id: String,
+    #[serde(with = "secret")]
     pub secret: String,
 }
 
@@ -1688,7 +1788,9 @@ pub struct YouTubeClient {
 pub struct YouTubeAccount {
     pub channel_id: String,
     pub title: String,
+    #[serde(with = "secret")]
     pub access_token: String,
+    #[serde(with = "secret")]
     pub refresh_token: String,
 }
 
@@ -1707,7 +1809,9 @@ pub struct TwitchAccount {
     pub user_id: String,
     pub login: String,
     pub display_name: String,
+    #[serde(with = "secret")]
     pub access_token: String,
+    #[serde(with = "secret")]
     pub refresh_token: String,
 }
 
@@ -1753,13 +1857,72 @@ impl Default for Config {
             twitch: None,
             youtube: None,
             youtube_client: YouTubeClient::default(),
+            relay: crate::relay::RelayServer::default(),
             mouse_buttons: Vec::new(),
-            hide_notifications: true,
+            macro_keyboard: MacroKeyboard::default(),
         }
     }
 }
 
-/// Perfil de las pruebas (en vez de `MIDULIVE_CONFIG_DIR`: cambiar el entorno
+/// Copia el archivo de configuración junto a él (`config.json.<kind>-<fecha>`)
+/// antes de que un guardado lo sobrescriba con menos datos.
+fn set_aside(path: &std::path::Path, kind: &str, why: &str) {
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let backup = path.with_extension(format!("json.{kind}-{stamp}"));
+    match std::fs::copy(path, &backup) {
+        Ok(_) => log::error!("Problema al leer {} ({why}); copia en {}", path.display(), backup.display()),
+        Err(copy) => log::error!("Problema al leer {} ({why}) y no se pudo copiar: {copy}", path.display()),
+    }
+}
+
+/// Carpeta de la configuración, dentro de la de datos del usuario.
+const CONFIG_FOLDER: &str = "Escenaria";
+/// La de Midulive, la app de la que parte Escenaria.
+const MIDULIVE_FOLDER: &str = "Midulive";
+const CONFIG_FILE: &str = "config.json";
+
+/// Escribe `data` en `path` de forma atómica y con permisos sólo para el usuario.
+fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let mut file = open_private(&tmp)?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, path)
+}
+
+/// La primera vez que se abre Escenaria, parte de la configuración de Midulive
+/// si la hay. La copia: Midulive conserva la suya.
+pub fn import_from_midulive() {
+    // Un perfil alternativo empieza vacío a propósito.
+    if std::env::var_os("ESCENARIA_CONFIG_DIR").is_some() {
+        return;
+    }
+    let Some(base) = dirs::config_dir() else { return };
+    let from = base.join(MIDULIVE_FOLDER).join(CONFIG_FILE);
+    match copy_if_new(&from, &base.join(CONFIG_FOLDER).join(CONFIG_FILE)) {
+        Ok(true) => log::info!("Configuración copiada de {}", from.display()),
+        Ok(false) => {}
+        Err(e) => log::error!("No se pudo copiar la configuración de {}: {e}", from.display()),
+    }
+}
+
+/// Copia `from` a `to` sólo si `to` no existe. Devuelve si se copió.
+fn copy_if_new(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<bool> {
+    if to.try_exists()? {
+        return Ok(false);
+    }
+    match std::fs::read(from) {
+        Ok(data) => write_private(to, &data).map(|()| true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Perfil de las pruebas (en vez de `ESCENARIA_CONFIG_DIR`: cambiar el entorno
 /// con otros hilos en marcha no es seguro).
 #[cfg(test)]
 static TEST_DIR: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
@@ -1791,29 +1954,31 @@ impl Config {
         if let Some(dir) = TEST_DIR.read().unwrap_or_else(|e| e.into_inner()).clone() {
             return dir.join("config.json");
         }
-        // MIDULIVE_CONFIG_DIR permite perfiles alternativos (y pruebas sin tocar el real).
-        if let Some(dir) = std::env::var_os("MIDULIVE_CONFIG_DIR") {
-            return PathBuf::from(dir).join("config.json");
+        // ESCENARIA_CONFIG_DIR permite perfiles alternativos (y pruebas sin tocar el real).
+        if let Some(dir) = std::env::var_os("ESCENARIA_CONFIG_DIR") {
+            return PathBuf::from(dir).join(CONFIG_FILE);
         }
         let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-        base.join("Midulive").join("config.json")
+        base.join(CONFIG_FOLDER).join(CONFIG_FILE)
     }
 
     pub fn load() -> Self {
         let path = Self::path();
         let mut cfg: Config = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice(&bytes) {
-                Ok(cfg) => cfg,
+                Ok(cfg) => {
+                    if serde_json::from_slice(&bytes).is_ok_and(|saved| secret::any_unreadable(&saved)) {
+                        // Las claves siguen en el archivo y pueden volver a servir (otro
+                        // usuario, un perfil restaurado): el guardado las dejaría vacías.
+                        set_aside(&path, "sealed", "hay claves que no se pueden descifrar");
+                    }
+                    cfg
+                }
                 Err(e) => {
                     // Se arranca con la configuración por defecto, pero el primer
                     // guardado sobrescribiría escenas, destinos y claves: se aparta
                     // antes una copia del archivo que no se pudo leer.
-                    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-                    let backup = path.with_extension(format!("json.unreadable-{stamp}"));
-                    match std::fs::copy(&path, &backup) {
-                        Ok(_) => log::error!("No se pudo leer {} ({e}); copia en {}", path.display(), backup.display()),
-                        Err(copy) => log::error!("No se pudo leer {} ({e}) ni copiarlo: {copy}", path.display()),
-                    }
+                    set_aside(&path, "unreadable", &e.to_string());
                     Config::default()
                 }
             },
@@ -1855,6 +2020,15 @@ impl Config {
         }
         self.audio.mic_volume = finite_clamp(self.audio.mic_volume, 1.0, 0.0, 2.0);
         self.audio.system_volume = finite_clamp(self.audio.system_volume, 1.0, 0.0, 2.0);
+        self.audio.music_app = self.audio.music_app.trim().to_string();
+        if !is_valid_music_app(&self.audio.music_app) {
+            self.audio.music_app = DEFAULT_MUSIC_APP.to_string();
+        }
+        {
+            use crate::engine::noise::{GATE_DEFAULT_DB, GATE_MAX_DB, GATE_MIN_DB};
+            let gate = self.audio.noise_gate_threshold_db;
+            self.audio.noise_gate_threshold_db = finite_clamp(gate, GATE_DEFAULT_DB, GATE_MIN_DB, GATE_MAX_DB);
+        }
         self.ui.dock_height = if self.ui.dock_height.is_finite() && self.ui.dock_height > 0.0 {
             self.ui.dock_height.clamp(100.0, 2000.0)
         } else {
@@ -1955,8 +2129,6 @@ impl Config {
 
     /// Guarda sólo si ningún estado posterior (`seq` mayor) se ha guardado ya en la misma ruta.
     pub fn save_seq(&self, seq: u64) -> std::io::Result<()> {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         // Un guardado de fondo y el de salir pueden coincidir: con el mismo
         // temporal, uno truncaría el que el otro está a punto de renombrar, o un
         // clon antiguo en segundo plano pisaría uno más reciente.
@@ -1968,20 +2140,7 @@ impl Config {
         if latest.get(&path).is_some_and(|&done| seq < done) {
             return Ok(());
         }
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-        file.write_all(&data)?;
-        file.sync_all()?;
-        std::fs::rename(&tmp, &path)?;
+        write_private(&path, &data)?;
         latest.insert(path, seq);
         Ok(())
     }
@@ -2040,10 +2199,10 @@ impl Config {
     /// ninguno de sus destinos activos (todos reciben el mismo vídeo y Kick, por
     /// ejemplo, puede cortar la emisión si lo supera).
     pub fn stream_bitrate(&self, canvas: Canvas) -> u32 {
-        self.destinations
+        self.stream_destinations()
             .iter()
-            .filter(|d| d.enabled && d.is_configured() && !d.uses_enhanced(self) && self.dest_canvas(d) == canvas)
-            .map(|d| d.platform.max_bitrate_kbps())
+            .filter(|d| !d.uses_enhanced(self) && self.dest_canvas(d) == canvas)
+            .map(|d| self.dest_max_bitrate_kbps(d))
             .fold(self.canvas_bitrate(canvas), u32::min)
     }
 
@@ -2111,6 +2270,46 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn midulive_settings_are_copied_only_the_first_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("Midulive").join("config.json");
+        let to = dir.path().join("Escenaria").join("config.json");
+        assert!(!super::copy_if_new(&from, &to).unwrap(), "sin Midulive no hay nada que copiar");
+        assert!(!to.exists());
+
+        std::fs::create_dir_all(from.parent().unwrap()).unwrap();
+        std::fs::write(&from, "original").unwrap();
+        assert!(super::copy_if_new(&from, &to).unwrap());
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "original");
+        assert_eq!(std::fs::read_to_string(&from).unwrap(), "original", "la de Midulive se conserva");
+
+        std::fs::write(&to, "cambiada en Escenaria").unwrap();
+        assert!(!super::copy_if_new(&from, &to).unwrap());
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "cambiada en Escenaria");
+    }
+
+    #[test]
+    fn macro_keys_are_stored_as_readable_json() {
+        use super::{BindingAction, MacroKey, MacroKeyBinding};
+        let shortcut = ::platform::keyboard::Shortcut::parse("Ctrl+Shift+F13").unwrap();
+        let binding = MacroKeyBinding {
+            key: MacroKey { scan_code: 0x4F, extended: false },
+            action: BindingAction::SendShortcut(shortcut),
+        };
+        let json = serde_json::to_value(binding).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "key": { "scan_code": 79, "extended": false },
+                "action": { "send_shortcut": "Ctrl+Shift+F13" }
+            })
+        );
+        assert_eq!(serde_json::from_value::<MacroKeyBinding>(json).unwrap(), binding);
+        let invalid = serde_json::json!({ "key": { "scan_code": 79, "extended": false }, "action": { "send_shortcut": "Ctrl+" } });
+        assert!(serde_json::from_value::<MacroKeyBinding>(invalid).is_err());
+    }
 
     #[test]
     fn youtube_live_page_is_the_connected_channel() {
@@ -2216,6 +2415,36 @@ mod tests {
             .collect();
         assert_eq!(backups.len(), 1);
         assert_eq!(std::fs::read(backups[0].path()).unwrap(), broken);
+    }
+
+    #[test]
+    fn a_config_with_undecryptable_keys_is_backed_up_before_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        use_test_dir(dir.path().to_path_buf());
+        let path = Config::path();
+        let mut config = Config::default();
+        config.save().unwrap();
+        let sealed_copies = || {
+            std::fs::read_dir(path.parent().unwrap())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().contains("sealed"))
+                .map(|e| std::fs::read_to_string(e.path()).unwrap())
+                .collect::<Vec<_>>()
+        };
+        Config::load();
+        assert!(sealed_copies().is_empty(), "con las claves legibles no hace falta copia");
+
+        config.destinations[0].key = "CLAVE".into();
+        let mut saved = serde_json::to_value(&config).unwrap();
+        saved["destinations"][0]["key"] = "dpapi:00ff".into();
+        std::fs::write(&path, saved.to_string()).unwrap();
+        let loaded = Config::load();
+        assert_eq!(loaded.destinations[0].key, "");
+        loaded.save().unwrap();
+        let copies = sealed_copies();
+        assert_eq!(copies.len(), 1);
+        assert!(copies[0].contains("dpapi:00ff"));
     }
 
     #[test]
@@ -2406,7 +2635,6 @@ mod canvas_tests {
         let config: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(config.transition, TransitionSettings::default());
         assert!(!config.vertical.enabled && config.output.dynamic_bitrate);
-        assert!(config.hide_notifications, "los avisos se ocultan por defecto, también en configuraciones de antes");
     }
 
     #[test]
@@ -2417,6 +2645,7 @@ mod canvas_tests {
         assert_eq!(url("http://localhost:3000"), Some("http://localhost:3000".into()));
         assert_eq!(url("/Users/yo/overlay.html"), Some("file:///Users/yo/overlay.html".into()));
         assert!(url("~/overlay.html").unwrap().starts_with("file:///"));
+        assert_eq!(url(r"C:\overlays\a.html"), Some("file:///C:/overlays/a.html".into()));
     }
 
     #[test]
@@ -2517,6 +2746,8 @@ mod countdown_tests {
         s2.sources.push(src);
         cfg.scenes.push(s2);
         cfg.audio.mic_volume = f32::NAN;
+        cfg.audio.noise_gate_threshold_db = 5.0;
+        cfg.audio.music_app = "..\\evil.bat".into();
         cfg.normalize();
 
         assert_ne!(cfg.scenes[0].id, cfg.scenes[1].id);
@@ -2525,6 +2756,23 @@ mod countdown_tests {
         assert!(cfg.scenes[1].sources[0].w >= 1.0 && cfg.scenes[1].sources[0].w.is_finite());
         assert_eq!(cfg.scenes[1].sources[0].opacity, 1.0);
         assert_eq!(cfg.audio.mic_volume, 1.0);
+        assert_eq!(cfg.audio.noise_gate_threshold_db, crate::engine::noise::GATE_MAX_DB);
+        assert_eq!(cfg.audio.music_app, DEFAULT_MUSIC_APP);
+    }
+
+    #[core::prelude::v1::test]
+    fn music_app_names() {
+        for ok in ["Spotify.exe", " Spotify.exe ".trim(), "foobar2000.exe", "Apple Music.exe", "VLC (x64).EXE"] {
+            assert!(is_valid_music_app(ok), "{ok}");
+        }
+        for bad in ["", ".exe", "Spotify", "C:\\Spotify.exe", "../x.exe", "a/b.exe", "x.exe\0", &format!("{}.exe", "a".repeat(64))] {
+            assert!(!is_valid_music_app(bad), "{bad:?}");
+        }
+        let mut audio = AudioSettings::default();
+        assert_eq!(audio.separated_music_app(), None, "desactivada de serie");
+        audio.music_split = true;
+        let expected = crate::engine::music::SUPPORTED.then_some(DEFAULT_MUSIC_APP);
+        assert_eq!(audio.separated_music_app(), expected);
     }
 
     #[core::prelude::v1::test]

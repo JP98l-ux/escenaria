@@ -1,0 +1,2 @@
+# Los scripts de shell se copian a servidores Linux: con CRLF no arrancan.
+*.sh text eol=lf

@@ -3,7 +3,7 @@
 //!
 //! Se leen el perfil y la colección de escenas activos (`user.ini`), el servicio
 //! principal (`service.json`) y las salidas extra de Aitum Multistream. Lo que
-//! Midulive no sabe representar (lienzos secundarios, filtros, escenas anidadas…)
+//! Escenaria no sabe representar (lienzos secundarios, filtros, escenas anidadas…)
 //! no se importa y queda explicado en las notas del informe.
 
 use crate::config::{
@@ -72,13 +72,7 @@ impl Machine for System {
         if !Path::new(path).is_file() {
             return None;
         }
-        objc2::rc::autoreleasepool(|_| {
-            let (size, turn) = platform::av::Asset::open(path).video_geometry()?;
-            // Vídeos grabados en vertical: la transformación gira 90°.
-            let rotated = turn.b.abs() > 0.5 && turn.c.abs() > 0.5;
-            let (w, h) = if rotated { (size.height, size.width) } else { (size.width, size.height) };
-            (w > 0.0 && h > 0.0).then_some((w as f32, h as f32))
-        })
+        platform::av::video_display_size(path)
     }
     fn countdown_size(&self, countdown: &Countdown) -> Option<(f32, f32)> {
         crate::engine::compositor::countdown_size(countdown)
@@ -86,17 +80,11 @@ impl Machine for System {
 }
 
 fn system_displays() -> Vec<ObsDisplay> {
-    use objc2_core_graphics::{CGDisplayCopyDisplayMode, CGDisplayMode};
-
     platform::cg::active_displays()
         .into_iter()
         .map(|id| {
             let uuid = platform::cg::display_uuid(id);
-            let mode = CGDisplayCopyDisplayMode(id);
-            let pixels = (
-                CGDisplayMode::pixel_width(mode.as_deref()) as u32,
-                CGDisplayMode::pixel_height(mode.as_deref()) as u32,
-            );
+            let pixels = platform::cg::display_pixels(id).unwrap_or((0, 0));
             ObsDisplay { id, uuid, pixels }
         })
         .collect()
@@ -295,7 +283,7 @@ fn parse_size(text: &str) -> Option<(f32, f32)> {
     Some((w.parse().ok()?, h.parse().ok()?))
 }
 
-/// Proporción que aplica Midulive al capturar la pantalla: nunca mayor que el lienzo.
+/// Proporción que aplica Escenaria al capturar la pantalla: nunca mayor que el lienzo.
 fn capture_fit(pixels: (f32, f32), canvas: (f32, f32)) -> f32 {
     (canvas.0 / pixels.0.max(1.0)).min(canvas.1 / pixels.1.max(1.0)).min(1.0)
 }
@@ -420,7 +408,7 @@ impl Item {
             6 if visible.0 <= bw && visible.1 <= bh => visible,                // sólo reducir
             _ => (visible.0 * inner, visible.1 * inner),                       // encajar
         };
-        // Midulive siempre centra el contenido en su caja: con «encajar» centrado
+        // Escenaria siempre centra el contenido en su caja: con «encajar» centrado
         // basta con la caja de OBS, que además no depende del tamaño original.
         if self.bounds_type == 2 && self.bounds_align == 0 {
             return (bx, by, bw, bh);
@@ -434,13 +422,21 @@ impl Item {
 
 enum Mapped {
     /// Fuente de vídeo: tipo, tamaño original en OBS y factor de su recorte
-    /// para pasarlo a los píxeles que captura Midulive.
+    /// para pasarlo a los píxeles que captura Escenaria.
     Visual { kind: SourceKind, native: Option<(f32, f32)>, crop_factor: (f32, f32), opacity: f32 },
     /// Cuenta atrás de cd.twitch-countdown.com; `page` es el tamaño de la página.
     Countdown { countdown: Countdown, page: (f32, f32) },
     Mic,
     SystemAudio,
     Unsupported(String),
+}
+
+/// Escenas convertidas; `active` es el índice de la que estaba en directo.
+struct Built<'c> {
+    scenes: Vec<Scene>,
+    active: Option<usize>,
+    mic: Option<(&'c Value, usize)>,
+    system: Option<&'c Value>,
 }
 
 struct Importer<'a> {
@@ -450,6 +446,9 @@ struct Importer<'a> {
     /// Lienzo de OBS (coordenadas de las escenas) y lienzo de salida.
     base: (f32, f32),
     canvas: (f32, f32),
+    /// Carpeta de un paquete de escenas: ahí se buscan las páginas locales que
+    /// ya no están donde las guardó OBS (el paquete se movió de sitio).
+    package_dir: Option<PathBuf>,
 }
 
 impl Importer<'_> {
@@ -470,7 +469,7 @@ impl Importer<'_> {
         self.canvas = (output.0 as f32, output.1 as f32);
         if base != output {
             self.note(format!(
-                "OBS componía a {}×{} y reescalaba a {}×{}: Midulive compone directamente a {}×{} (posiciones reescaladas)",
+                "OBS componía a {}×{} y reescalaba a {}×{}: Escenaria compone directamente a {}×{} (posiciones reescaladas)",
                 base.0, base.1, output.0, output.1, output.0, output.1
             ));
         }
@@ -546,7 +545,7 @@ impl Importer<'_> {
         if let Some(format) = format
             && format != "mp4"
         {
-            self.notes.push(format!("Grabación en «{format}» de OBS: Midulive graba en MP4"));
+            self.notes.push(format!("Grabación en «{format}» de OBS: Escenaria graba en MP4"));
         }
         if let Some(reconnect) = ini.flag("Output", "Reconnect") {
             out.auto_reconnect = reconnect;
@@ -572,7 +571,7 @@ impl Importer<'_> {
                     self.note(format!("Servicio principal «{name}»: no se conoce su servidor RTMP; no se importa"));
                 } else {
                     if settings["use_auth"].as_bool() == Some(true) {
-                        self.note("El servidor personalizado de OBS usa usuario y contraseña: Midulive no los admite");
+                        self.note("El servidor personalizado de OBS usa usuario y contraseña: Escenaria no los admite");
                     }
                     let label = if name.is_empty() { platform.label() } else { name };
                     targets.push((platform, label.to_string(), server.to_string(), key));
@@ -598,7 +597,7 @@ impl Importer<'_> {
             targets.push((platform_for(name, server), name.to_string(), server.to_string(), key.to_string()));
         }
 
-        // Emisiones del lienzo vertical: Midulive tiene un único lienzo.
+        // Emisiones del lienzo vertical: Escenaria tiene un único lienzo.
         let vertical = read_json(&obs.join("plugin_config").join("vertical-canvas").join("config.json"));
         let vertical_outputs = vertical["canvas"]
             .as_array()
@@ -607,7 +606,7 @@ impl Importer<'_> {
             .flat_map(|c| c["stream_outputs"].as_array().into_iter().flatten())
             .count();
         if vertical_outputs > 0 {
-            self.note(format!("{vertical_outputs} emisión(es) del lienzo vertical no importadas (Midulive tiene un solo lienzo)"));
+            self.note(format!("{vertical_outputs} emisión(es) del lienzo vertical no importadas (Escenaria tiene un solo lienzo)"));
         }
         targets
     }
@@ -666,36 +665,105 @@ impl Importer<'_> {
         found.or_else(|| self.displays.first().cloned())
     }
 
+    /// Captura de la pantalla `display`, con el recorte de OBS pasado a sus píxeles.
+    fn display_visual(&mut self, source: &Value, display: ObsDisplay) -> Mapped {
+        let show_cursor = source["settings"]["show_cursor"].as_bool()
+            .or(source["settings"]["capture_cursor"].as_bool())
+            .unwrap_or(true);
+        let pixels = (display.pixels.0 as f32, display.pixels.1 as f32);
+        let fit = capture_fit(pixels, self.canvas);
+        let opacity = self.opacity(source);
+        let uuid = (!display.uuid.is_empty()).then(|| display.uuid.clone());
+        let kind = SourceKind::Display { display_id: display.id, show_cursor, uuid };
+        Mapped::Visual { kind, native: Some(pixels), crop_factor: (fit, fit), opacity }
+    }
+
+    /// Ruta de una página local de una fuente de navegador. Sólo se aceptan
+    /// archivos HTML; si no está donde la guardó OBS se busca, por su nombre,
+    /// en la carpeta del paquete.
+    fn local_page(&mut self, name: &str, path: &str) -> Result<String, &'static str> {
+        let original = Path::new(path);
+        if !is_html(original) {
+            return Err("página local que no es HTML");
+        }
+        if original.is_file() {
+            return Ok(path.to_string());
+        }
+        let moved = self
+            .package_dir
+            .as_ref()
+            .zip(original.file_name())
+            .map(|(dir, file)| dir.join(file))
+            .filter(|p| p.is_file());
+        match moved {
+            Some(found) => Ok(found.to_string_lossy().into_owned()),
+            None => {
+                self.note(format!("«{name}»: no se encuentra {path}; elige el archivo en las propiedades de la fuente"));
+                Ok(path.to_string())
+            }
+        }
+    }
+
+    /// Texto que OBS leía de un archivo. En un paquete ajeno, sólo de los suyos:
+    /// si no, podría sacar en pantalla cualquier archivo del usuario.
+    fn text_from_file(&mut self, name: &str, path: &str) -> String {
+        let file = match &self.package_dir {
+            Some(dir) => package_file(dir, Path::new(path)),
+            None => Some(PathBuf::from(path)),
+        };
+        file.and_then(|file| read_text_file(&file)).unwrap_or_else(|| {
+            self.note(format!("«{name}»: no se importa el texto de {path}"));
+            String::new()
+        })
+    }
+
+    /// Un paquete ajeno intenta abrir algo de otro equipo de la red.
+    fn reaches_network_files(&self, settings: &Value) -> bool {
+        self.package_dir.is_some()
+            && ["file", "local_file", "text_file"]
+                .iter()
+                .any(|key| settings[*key].as_str().is_some_and(is_network_path))
+    }
+
     fn map(&mut self, source: &Value) -> Mapped {
         let name = source["name"].as_str().unwrap_or("");
         let id = source["id"].as_str().unwrap_or("");
         let s = &source["settings"];
         let unsupported = |what: &str| Mapped::Unsupported(format!("«{name}» ({what})"));
         let visual = |kind, native, crop_factor, opacity| Mapped::Visual { kind, native, crop_factor, opacity };
+        if self.reaches_network_files(s) {
+            return unsupported("archivo de otro equipo de la red");
+        }
         match id {
-            "coreaudio_input_capture" => Mapped::Mic,
-            "coreaudio_output_capture" | "sck_audio_capture" => Mapped::SystemAudio,
+            "coreaudio_input_capture" | "wasapi_input_capture" => Mapped::Mic,
+            "coreaudio_output_capture" | "sck_audio_capture" | "wasapi_output_capture" => Mapped::SystemAudio,
+            // Windows: la pantalla de OBS se identifica por un id que Escenaria
+            // no comparte; la captura de juego no existe aquí y se aproxima con
+            // la pantalla entera (en juegos a pantalla completa se ve igual).
+            "monitor_capture" | "game_capture" => {
+                if id == "game_capture" {
+                    self.note(format!("«{name}»: la captura de juego se importa como captura de la pantalla principal"));
+                }
+                let Some(display) = self.displays.first().cloned() else {
+                    return unsupported("no hay pantallas");
+                };
+                self.display_visual(source, display)
+            }
             "screen_capture" | "display_capture" | "window_capture" => {
-                let show_cursor = s["show_cursor"].as_bool().unwrap_or(true);
                 let kind = if id == "window_capture" { 1 } else if id == "display_capture" { 0 } else { s["type"].as_u64().unwrap_or(0) };
                 match kind {
                     0 => {
                         let Some(display) = self.display(name, s["display_uuid"].as_str()) else {
                             return unsupported("no hay pantallas");
                         };
-                        let pixels = (display.pixels.0 as f32, display.pixels.1 as f32);
-                        let fit = capture_fit(pixels, self.canvas);
-                        let opacity = self.opacity(source);
-                        let uuid = (!display.uuid.is_empty()).then(|| display.uuid.clone());
-                        let kind = SourceKind::Display { display_id: display.id, show_cursor, uuid };
-                        visual(kind, Some(pixels), (fit, fit), opacity)
+                        self.display_visual(source, display)
                     }
                     1 => {
                         let window_id = s["window"].as_u64().unwrap_or(0) as u32;
                         let title = s["window_name"].as_str().unwrap_or("").to_string();
                         self.note(format!("«{name}»: captura de ventana importada; vuelve a elegir la ventana (los ids cambian al reiniciar las apps)"));
                         let opacity = self.opacity(source);
-                        visual(SourceKind::Window { window_id, title }, None, (1.0, 1.0), opacity)
+                        visual(SourceKind::Window { window_id, title, app: String::new() }, None, (1.0, 1.0), opacity)
                     }
                     _ => unsupported("captura de aplicación"),
                 }
@@ -737,7 +805,7 @@ impl Importer<'_> {
             "text_ft2_source" | "text_ft2_source_v2" => {
                 let from_file = s["from_file"].as_bool() == Some(true);
                 let text = if from_file {
-                    s["text_file"].as_str().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default()
+                    self.text_from_file(name, s["text_file"].as_str().unwrap_or(""))
                 } else {
                     s["text"].as_str().unwrap_or("").to_string()
                 };
@@ -767,9 +835,23 @@ impl Importer<'_> {
                     }
                     None => {
                         let local = s["is_local_file"].as_bool() == Some(true);
-                        let url = if local { s["local_file"].as_str().unwrap_or("") } else { url };
+                        let local_page;
+                        let url = if local {
+                            match self.local_page(name, s["local_file"].as_str().unwrap_or("")) {
+                                Ok(path) => {
+                                    local_page = path;
+                                    local_page.as_str()
+                                }
+                                Err(why) => return unsupported(why),
+                            }
+                        } else {
+                            url
+                        };
                         if url.is_empty() {
                             return unsupported("navegador sin URL");
+                        }
+                        if !local && self.package_dir.is_some() && !is_web_address(url) {
+                            return unsupported("dirección que no es web");
                         }
                         let fps = if s["fps_custom"].as_bool() == Some(true) { s["fps"].as_u64().unwrap_or(30) } else { 30 };
                         let browser = crate::config::BrowserSource {
@@ -779,7 +861,7 @@ impl Importer<'_> {
                             fps: fps.clamp(1, 60) as u32,
                             css: s["css"].as_str().map(str::to_string).unwrap_or_else(|| crate::config::BROWSER_DEFAULT_CSS.into()),
                         };
-                        self.note(format!("«{name}»: página web importada; su audio (alertas con sonido) no se captura"));
+                        self.note("Las páginas web se importan sin su audio (las alertas no suenan en el directo)");
                         let opacity = self.opacity(source);
                         visual(SourceKind::Browser(browser), Some(page), (1.0, 1.0), opacity)
                     }
@@ -817,8 +899,47 @@ impl Importer<'_> {
         }
     }
 
-    /// Escenas del lienzo principal en el orden de OBS.
+    /// Escenas del lienzo principal en el orden de OBS, con el micro y el audio
+    /// del sistema de la colección.
     fn scenes(&mut self, collection: &Value, config: &mut Config) {
+        let built = self.build_scenes(collection);
+        let Built { scenes, active, mut mic, mut system } = built;
+        // Canales de audio globales (Ajustes → Audio de OBS).
+        for key in ["AuxAudioDevice1", "AuxAudioDevice2", "AuxAudioDevice3", "AuxAudioDevice4"] {
+            if collection[key].is_object() && mic.is_none() {
+                mic = Some((&collection[key], scenes.len()));
+            }
+        }
+        for key in ["DesktopAudioDevice1", "DesktopAudioDevice2"] {
+            if collection[key].is_object() {
+                system.get_or_insert(&collection[key]);
+            }
+        }
+
+        if let Some((source, count)) = mic {
+            self.mic(source, config);
+            if count < scenes.len() {
+                self.note(format!(
+                    "El micrófono estaba en {count} de {} escenas de OBS; en Escenaria suena en todas",
+                    scenes.len()
+                ));
+            }
+        }
+        if let Some(source) = system {
+            let audio = &mut config.audio;
+            audio.system_enabled = source["enabled"].as_bool().unwrap_or(true);
+            audio.system_volume = f32_of(&source["volume"]).unwrap_or(1.0).clamp(0.0, 1.5);
+            audio.system_muted = source["muted"].as_bool().unwrap_or(false);
+        }
+        if !scenes.is_empty() {
+            config.active_scene = scenes[active.unwrap_or(0)].id;
+            config.scenes = scenes;
+        }
+    }
+
+    /// Convierte las escenas del lienzo principal sin tocar la configuración;
+    /// lo no importable queda en las notas.
+    fn build_scenes<'c>(&mut self, collection: &'c Value) -> Built<'c> {
         let sources = collection["sources"].as_array().map(Vec::as_slice).unwrap_or_default();
         let by_uuid: HashMap<&str, &Value> =
             sources.iter().filter_map(|s| Some((s["uuid"].as_str()?, s))).collect();
@@ -847,7 +968,7 @@ impl Importer<'_> {
         let (sx, sy) = (self.canvas.0 / self.base.0.max(1.0), self.canvas.1 / self.base.1.max(1.0));
 
         let mut scenes = Vec::new();
-        let mut active_id = None;
+        let mut active_ix = None;
         let mut skipped: Vec<(String, Vec<String>)> = Vec::new();
         let mut unsupported: Vec<String> = Vec::new();
         let mut mic: Option<(&Value, usize)> = None;
@@ -939,7 +1060,7 @@ impl Importer<'_> {
                     self.note(format!("«{name}»: el volteo no se importa"));
                 }
                 if item.bounds_type == 1 || item.bounds_type == 3 {
-                    self.note(format!("«{name}»: Midulive encaja sin deformar ni recortar (en OBS se estiraba o cubría la caja)"));
+                    self.note(format!("«{name}»: Escenaria encaja sin deformar ni recortar (en OBS se estiraba o cubría la caja)"));
                 }
                 let (x, y, w, h) = rect;
                 let mut out = Source::new(name, kind, (self.canvas.0 as u32, self.canvas.1 as u32));
@@ -956,37 +1077,9 @@ impl Importer<'_> {
                 }
             }
             if Some(scene_name) == active {
-                active_id = Some(scene.id);
+                active_ix = Some(scenes.len());
             }
             scenes.push(scene);
-        }
-
-        // Canales de audio globales (Ajustes → Audio de OBS).
-        for key in ["AuxAudioDevice1", "AuxAudioDevice2", "AuxAudioDevice3", "AuxAudioDevice4"] {
-            if collection[key].is_object() && mic.is_none() {
-                mic = Some((&collection[key], scenes.len()));
-            }
-        }
-        for key in ["DesktopAudioDevice1", "DesktopAudioDevice2"] {
-            if collection[key].is_object() {
-                system.get_or_insert(&collection[key]);
-            }
-        }
-
-        if let Some((source, count)) = mic {
-            self.mic(source, config);
-            if count < scenes.len() {
-                self.note(format!(
-                    "El micrófono estaba en {count} de {} escenas de OBS; en Midulive suena en todas",
-                    scenes.len()
-                ));
-            }
-        }
-        if let Some(source) = system {
-            let audio = &mut config.audio;
-            audio.system_enabled = source["enabled"].as_bool().unwrap_or(true);
-            audio.system_volume = f32_of(&source["volume"]).unwrap_or(1.0).clamp(0.0, 1.5);
-            audio.system_muted = source["muted"].as_bool().unwrap_or(false);
         }
 
         for what in unsupported {
@@ -994,14 +1087,11 @@ impl Importer<'_> {
         }
         for (canvas, names) in skipped {
             self.notes.push(format!(
-                "Lienzo «{canvas}» no importado (Midulive tiene un único lienzo): {}",
+                "Lienzo «{canvas}» no importado (Escenaria tiene un único lienzo): {}",
                 names.join(", ")
             ));
         }
-        if !scenes.is_empty() {
-            config.active_scene = active_id.unwrap_or(scenes[0].id);
-            config.scenes = scenes;
-        }
+        Built { scenes, active: active_ix, mic, system }
     }
 
     fn mic(&mut self, source: &Value, config: &mut Config) {
@@ -1022,7 +1112,7 @@ impl Importer<'_> {
             self.note(format!("Filtros de audio no soportados en «{name}»: {}", unsupported.join(", ")));
         }
         if volume > 1.5 {
-            self.note(format!("«{name}»: la ganancia de OBS supera el máximo de Midulive (150 %)"));
+            self.note(format!("«{name}»: la ganancia de OBS supera el máximo de Escenaria (150 %)"));
         }
         if let Some(device) = device
             && !self.machine.microphones().iter().any(|m| m == device)
@@ -1091,7 +1181,14 @@ pub fn import(obs: &Path, base: &Config, machine: &dyn Machine) -> Result<Import
 
     let mut config = base.clone();
     let mut importer =
-        Importer { machine, displays: machine.displays(), notes: Vec::new(), base: (1920.0, 1080.0), canvas: (1920.0, 1080.0) };
+        Importer {
+            machine,
+            displays: machine.displays(),
+            notes: Vec::new(),
+            base: (1920.0, 1080.0),
+            canvas: (1920.0, 1080.0),
+            package_dir: None,
+        };
     importer.video(&ini, &mut config);
     importer.output(&ini, &profile, &mut config);
     let targets = importer.targets(obs, &profile, &profile_name);
@@ -1101,16 +1198,111 @@ pub fn import(obs: &Path, base: &Config, machine: &dyn Machine) -> Result<Import
     Ok(Import { config, profile, collection: collection_path, notes: importer.notes })
 }
 
+// ---------- Paquetes de escenas ----------
+
+/// Tamaño máximo de una colección de escenas exportada (las reales ocupan KB).
+pub const MAX_SCENE_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// Un texto en pantalla no llega a esto ni de lejos.
+const MAX_TEXT_FILE_BYTES: u64 = 64 * 1024;
+
+/// Escenas de un paquete externo, listas para añadir.
+pub struct SceneImport {
+    pub scenes: Vec<Scene>,
+    pub notes: Vec<String>,
+}
+
+/// Rutas de otro equipo (`\\servidor\…`, `//servidor/…`, `\\?\UNC\…`). Windows
+/// se identifica ante él con sólo abrirlas: en un paquete ajeno, eso le daría a
+/// su autor el hash de la contraseña del usuario.
+fn is_network_path(path: &str) -> bool {
+    let path = path.trim_start();
+    path.chars().take(2).filter(|c| matches!(c, '\\' | '/')).count() == 2 || path.starts_with(r"\??\")
+}
+
+/// Dirección web de verdad: ni `file://` ni una ruta escrita como dirección.
+fn is_web_address(url: &str) -> bool {
+    let url = url.trim();
+    match url.split_once("://") {
+        Some((scheme, _)) => scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"),
+        None => !url.starts_with(['/', '\\', '~']) && !Path::new(url).is_absolute(),
+    }
+}
+
+/// Archivo de un paquete en `dir`: donde dice `path` si está dentro, o el que
+/// se llama igual junto al `.json`. Nunca uno de fuera del paquete.
+fn package_file(dir: &Path, path: &Path) -> Option<PathBuf> {
+    let inside = path.canonicalize().ok().zip(dir.canonicalize().ok()).filter(|(file, dir)| file.starts_with(dir));
+    match inside {
+        Some((file, _)) => Some(file),
+        None => path.file_name().map(|name| dir.join(name)),
+    }
+}
+
+fn read_text_file(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_TEXT_FILE_BYTES {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+fn is_html(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"))
+}
+
+/// Lee las escenas de una colección exportada de OBS (`.json`) para el lienzo
+/// `canvas`, sin tocar el audio, la salida ni los destinos.
+pub fn import_scenes(path: &Path, canvas: (u32, u32), machine: &dyn Machine) -> Result<SceneImport> {
+    let is_json = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    anyhow::ensure!(is_json, "Elige el archivo .json de la colección de escenas");
+    let size = std::fs::metadata(path).with_context(|| format!("No se pudo leer {}", path.display()))?.len();
+    anyhow::ensure!(size <= MAX_SCENE_FILE_BYTES, "{} es demasiado grande para ser una colección de escenas", path.display());
+    let text = std::fs::read(path).with_context(|| format!("No se pudo leer {}", path.display()))?;
+    let collection: Value =
+        serde_json::from_slice(&text).with_context(|| format!("{} no es JSON válido", path.display()))?;
+    anyhow::ensure!(collection["sources"].is_array(), "{} no es una colección de escenas de OBS", path.display());
+
+    let canvas = (canvas.0 as f32, canvas.1 as f32);
+    let mut importer = Importer {
+        machine,
+        displays: machine.displays(),
+        notes: Vec::new(),
+        // Las colecciones exportadas no guardan su lienzo: OBS usa 1920×1080 por defecto.
+        base: (1920.0, 1080.0),
+        canvas,
+        package_dir: path.parent().map(Path::to_path_buf),
+    };
+    let scenes = importer.build_scenes(&collection).scenes;
+    anyhow::ensure!(!scenes.is_empty(), "{} no tiene escenas", path.display());
+    Ok(SceneImport { scenes, notes: importer.notes })
+}
+
+/// Añade `new` tras las escenas de `existing`; los nombres repetidos pasan a
+/// «Nombre (2)», «Nombre (3)»…
+pub fn append_scenes(existing: &mut Vec<Scene>, new: Vec<Scene>) {
+    for mut scene in new {
+        let base = scene.name.clone();
+        let mut n = 2;
+        while existing.iter().any(|s| s.name == scene.name) {
+            scene.name = format!("{base} ({n})");
+            n += 1;
+        }
+        existing.push(scene);
+    }
+}
+
 // ---------- Línea de órdenes ----------
 
-/// `midulive --import-obs [--obs-dir <carpeta>] [--dry-run]`
+/// `escenaria --import-obs [--obs-dir <carpeta>] [--dry-run]`
 pub fn cli(args: &[String]) -> i32 {
     let value_of = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
     let dir = value_of("--obs-dir").map(PathBuf::from).unwrap_or_else(default_dir);
     let dry_run = args.iter().any(|a| a == "--dry-run");
     if !dry_run && !args.iter().any(|a| a == "--force") && app_running() {
         eprintln!(
-            "Midulive está abierto: ciérralo antes de importar (al salir guarda su configuración y \
+            "Escenaria está abierto: ciérralo antes de importar (al salir guarda su configuración y \
              sobrescribiría la importada). Usa --force para importar igualmente."
         );
         return 1;
@@ -1149,14 +1341,13 @@ pub fn cli(args: &[String]) -> i32 {
     }
 }
 
-/// ¿Hay otra instancia de Midulive (la app, no esta orden) en marcha?
+/// ¿Hay otra instancia de Escenaria (la app, no esta orden) en marcha?
 fn app_running() -> bool {
-    let own = std::process::id().to_string();
-    std::process::Command::new("pgrep")
-        .args(["-x", "midulive"])
-        .output()
-        .map(|out| String::from_utf8_lossy(&out.stdout).lines().any(|pid| pid.trim() != own))
-        .unwrap_or(false)
+    platform::wasapi::is_running_elsewhere().unwrap_or_else(|e| {
+        // Ante la duda no se importa: con la app abierta se perdería (hay `--force`).
+        eprintln!("No se pudo comprobar si Escenaria está abierto: {e}");
+        true
+    })
 }
 
 fn print_report(result: &Import) {
@@ -1271,7 +1462,7 @@ mod tests {
 
     /// Instalación de OBS de prueba parecida a una real (claves inventadas).
     fn fixture() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("midulive-obs-{}", new_id()));
+        let dir = std::env::temp_dir().join(format!("escenaria-obs-{}", new_id()));
         write(&dir, "user.ini", "[Basic]\nProfileDir=Stream Config\nSceneCollectionFile=Directo.json\n");
         write(
             &dir,
@@ -1407,7 +1598,7 @@ mod tests {
         assert!((cx - 439.0).abs() <= 1.0 && (cy - 538.0).abs() <= 1.0, "centro ({cx}, {cy})");
 
         let notes = result.notes.join("\n");
-        for expected in ["Chat", "Limitador", "Escena vertical", "29.97", "fragmented_mov"] {
+        for expected in ["sin su audio", "Limitador", "Escena vertical", "29.97", "fragmented_mov"] {
             assert!(notes.contains(expected), "falta «{expected}» en las notas:\n{notes}");
         }
         std::fs::remove_dir_all(dir).ok();
@@ -1462,5 +1653,150 @@ mod tests {
         assert_eq!(capture_fit((3840.0, 2160.0), (1920.0, 1080.0)), 0.5);
         let ini = Ini::parse("\u{feff}[A]\nk = v\n;c\n[B]\nn=2\nempty=\n");
         assert_eq!((ini.get("A", "k"), ini.num("B", "n"), ini.get("B", "empty")), (Some("v"), Some(2.0), None));
+    }
+
+    /// Paquete de overlays como los que se venden para OBS: páginas locales,
+    /// una captura de juego y escenas con nombres que ya existen.
+    fn package() -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("escenaria-pack-{}", new_id()));
+        write(&dir, "juego.html", "<html></html>");
+        write(&dir, "notas.txt", "x");
+        let collection = serde_json::json!({
+            "scene_order": [{"name": "En juego"}, {"name": "Pausa"}],
+            "sources": [
+                {"name": "Juego", "uuid": "u-juego", "id": "browser_source", "settings": {
+                    "is_local_file": true, "local_file": "C:/otra/carpeta/juego.html", "width": 1920, "height": 1080}},
+                {"name": "Pausa web", "uuid": "u-pausa", "id": "browser_source", "settings": {
+                    "is_local_file": true, "local_file": "C:/otra/carpeta/pausa.html", "width": 1920, "height": 1080}},
+                {"name": "Notas", "uuid": "u-txt", "id": "browser_source", "settings": {
+                    "is_local_file": true, "local_file": dir.join("notas.txt").to_string_lossy()}},
+                {"name": "Captura de juego", "uuid": "u-game", "id": "game_capture", "settings": {}},
+                {"name": "Mic", "uuid": "u-mic", "id": "wasapi_input_capture", "settings": {}},
+                {"name": "En juego", "uuid": "s-juego", "id": "scene", "settings": {"items": [
+                    item("Captura de juego", "u-game", serde_json::json!({})),
+                    item("Juego", "u-juego", serde_json::json!({})),
+                    item("Notas", "u-txt", serde_json::json!({})),
+                    item("Mic", "u-mic", serde_json::json!({}))
+                ]}},
+                {"name": "Pausa", "uuid": "s-pausa", "id": "scene", "settings": {"items": [
+                    item("Pausa web", "u-pausa", serde_json::json!({}))
+                ]}}
+            ]
+        });
+        let file = dir.join("Paquete (OBS).json");
+        std::fs::write(&file, collection.to_string()).unwrap();
+        (dir, file)
+    }
+
+    #[test]
+    fn imports_only_the_scenes_of_a_moved_package() {
+        let (dir, file) = package();
+        let import = import_scenes(&file, (1920, 1080), &Fake).unwrap();
+        let names: Vec<&str> = import.scenes.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["En juego", "Pausa"]);
+
+        // El micro no es una fuente de escena; el .txt no se carga como página.
+        let juego = &import.scenes[0].sources;
+        assert_eq!(juego.len(), 2);
+        assert!(matches!(juego[0].kind, SourceKind::Display { display_id: 1, .. }));
+        let SourceKind::Browser(page) = &juego[1].kind else { panic!("{:?}", juego[1].kind) };
+        assert_eq!(Path::new(&page.url), dir.join("juego.html"), "se busca junto al .json");
+
+        // La que no está en ningún sitio se importa igual, con aviso.
+        let SourceKind::Browser(pausa) = &import.scenes[1].sources[0].kind else { panic!() };
+        assert_eq!(pausa.url, "C:/otra/carpeta/pausa.html");
+        let notes = import.notes.join("\n");
+        assert!(notes.contains("pausa.html"), "{notes}");
+        assert!(notes.contains("captura de juego"), "{notes}");
+        assert!(notes.contains("no es HTML"), "{notes}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_package_cannot_reach_the_network_or_files_outside_it() {
+        struct NoNetwork;
+        impl Machine for NoNetwork {
+            fn displays(&self) -> Vec<ObsDisplay> {
+                Fake.displays()
+            }
+            fn microphones(&self) -> Vec<String> {
+                Vec::new()
+            }
+            fn cameras(&self) -> Vec<String> {
+                Vec::new()
+            }
+            fn image_size(&self, path: &str) -> Option<(f32, f32)> {
+                panic!("no se debe abrir {path}")
+            }
+            fn video_size(&self, path: &str) -> Option<(f32, f32)> {
+                panic!("no se debe abrir {path}")
+            }
+            fn countdown_size(&self, _: &Countdown) -> Option<(f32, f32)> {
+                None
+            }
+        }
+        let root = std::env::temp_dir().join(format!("escenaria-pack-{}", new_id()));
+        write(&root, "privado.txt", "secreto");
+        write(&root, "pack/hola.txt", "hola");
+        let text = |name: &str, path: &str| {
+            serde_json::json!({"name": name, "uuid": name, "id": "text_ft2_source_v2",
+                "settings": {"from_file": true, "text_file": path}})
+        };
+        let source = |name: &str, id: &str, settings: Value| {
+            serde_json::json!({"name": name, "uuid": name, "id": id, "settings": settings})
+        };
+        let mut sources = vec![
+            text("fuera", &root.join("privado.txt").to_string_lossy()),
+            text("dentro", "C:/otra/carpeta/hola.txt"),
+            text("red-texto", r"\\malo\x\a.txt"),
+            source("red-imagen", "image_source", serde_json::json!({"file": r"\\malo\x\a.png"})),
+            source("red-video", "ffmpeg_source", serde_json::json!({"local_file": "//malo/x/a.mp4"})),
+            source("red-unc", "image_source", serde_json::json!({"file": r"\\?\UNC\malo\x\a.png"})),
+            source("red-pagina", "browser_source",
+                serde_json::json!({"is_local_file": true, "local_file": r"\\malo\x\a.html"})),
+            source("url-file", "browser_source", serde_json::json!({"url": "file://malo/x/a.html"})),
+            source("url-ruta", "browser_source", serde_json::json!({"url": r"\\malo\x\a.html"})),
+            source("web", "browser_source", serde_json::json!({"url": "https://example.com/a"})),
+        ];
+        let items: Vec<Value> = sources
+            .iter()
+            .map(|s| s["name"].as_str().unwrap())
+            .map(|name| item(name, name, serde_json::json!({})))
+            .collect();
+        sources.push(source("Escena", "scene", serde_json::json!({"items": items})));
+        let file = root.join("pack").join("pack.json");
+        std::fs::write(&file, serde_json::json!({"sources": sources}).to_string()).unwrap();
+
+        let import = import_scenes(&file, (1920, 1080), &NoNetwork).unwrap();
+        let imported: Vec<&str> = import.scenes[0].sources.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(imported, ["fuera", "dentro", "web"]);
+        let texts: Vec<&str> = import.scenes[0]
+            .sources
+            .iter()
+            .filter_map(|s| if let SourceKind::Text { text, .. } = &s.kind { Some(text.as_str()) } else { None })
+            .collect();
+        assert_eq!(texts, ["", "hola"]);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn rejects_files_that_are_not_scene_collections() {
+        let dir = std::env::temp_dir().join(format!("escenaria-pack-{}", new_id()));
+        write(&dir, "config.js", "window.STREAM = {}");
+        write(&dir, "otra.json", r#"{"nombre": "x"}"#);
+        write(&dir, "rota.json", "{");
+        write(&dir, "vacia.json", r#"{"sources": []}"#);
+        for file in ["config.js", "otra.json", "rota.json", "vacia.json", "no-existe.json"] {
+            assert!(import_scenes(&dir.join(file), (1920, 1080), &Fake).is_err(), "{file}");
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn appended_scenes_get_unique_names() {
+        let mut scenes = vec![Scene::new("Pausa"), Scene::new("Pausa (2)")];
+        append_scenes(&mut scenes, vec![Scene::new("Pausa"), Scene::new("Final"), Scene::new("Final")]);
+        let names: Vec<&str> = scenes.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["Pausa", "Pausa (2)", "Pausa (3)", "Final", "Final (2)"]);
     }
 }

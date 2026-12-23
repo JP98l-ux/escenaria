@@ -1,12 +1,10 @@
-//! Fuente de vídeo: decodifica un archivo con AVAssetReader (VideoToolbox por
-//! hardware) en su propio hilo y publica cada fotograma a su hora. El audio
+//! Fuente de vídeo: decodifica un archivo (Media Foundation)
+//! en su propio hilo y publica cada fotograma a su hora. El audio
 //! entra en el mezclador como una entrada más, al mismo reloj que la imagen.
 
 use super::audio::{AudioInput, BLOCK_FRAMES, SAMPLE_RATE};
 use super::capture::FrameSlot;
-use objc2::rc::autoreleasepool;
-use objc2_core_media::CMSampleBuffer;
-use platform::av::{Asset, Reader};
+use platform::av::{Asset, Reader, Sample};
 use platform::cm::{SampleBufferExt, seconds};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,7 +47,7 @@ impl VideoPlayer {
         let cancelled = Arc::new(AtomicBool::new(false));
         let (path, stop, ctl) = (path.to_string(), cancelled.clone(), control.clone());
         let spawned = std::thread::Builder::new()
-            .name("midulive-video".into())
+            .name("escenaria-video".into())
             .spawn(move || {
                 platform::process::set_thread_qos(platform::process::ThreadQos::UserInitiated);
                 play(&path, &slot, &ctl, &stop, &active, fps)
@@ -128,10 +126,10 @@ fn play(path: &str, slot: &FrameSlot, control: &VideoControl, cancelled: &Atomic
         } else if !with_video && !has_audio {
             wait_inactive(origin, duration, active, cancelled)
         } else {
-            autoreleasepool(|_| match open(&asset, start, with_video) {
+            match open(&asset, start, with_video) {
                 Some(pass) => run_pass(&pass, origin, audio_from, slot, control, cancelled, active, with_video),
                 None => PassEnd::Finished { produced: false },
-            })
+            }
         };
         if cancelled.load(Ordering::Relaxed) {
             break;
@@ -219,7 +217,7 @@ fn open(asset: &Asset, start: Duration, with_video: bool) -> Option<Pass> {
 }
 
 /// Segundos de presentación de una muestra (0 si no lo trae o está dañado).
-fn pts(sample: &CMSampleBuffer) -> Duration {
+fn pts(sample: &Sample) -> Duration {
     let secs = seconds(sample.pts());
     let valid = secs.is_finite() && (0.0..MAX_DURATION_SECS).contains(&secs);
     Duration::from_secs_f64(if valid { secs } else { 0.0 })
@@ -227,7 +225,7 @@ fn pts(sample: &CMSampleBuffer) -> Duration {
 
 /// PCM float32 intercalado de una muestra de audio, en `data` (se reutiliza
 /// su memoria de una muestra a la siguiente).
-fn pcm_into(sample: &CMSampleBuffer, data: &mut Vec<f32>) {
+fn pcm_into(sample: &Sample, data: &mut Vec<f32>) {
     sample.copy_f32(data);
 }
 
@@ -258,91 +256,84 @@ fn run_pass(
             let at = origin.elapsed();
             return PassEnd::Switch { at, audio_at: audio_at.max(at) };
         }
-        // Un pool por vuelta: lo que AVFoundation autolibera al leer muestras se
-        // suelta enseguida y no se acumula durante toda la pasada (vídeos largos).
-        let Some(wake) = autoreleasepool(|_| {
-            let elapsed = origin.elapsed();
-            // Audio: se entrega lo que cae antes de `elapsed + AUDIO_LEAD`.
-            let horizon = elapsed + AUDIO_LEAD;
-            while !audio_done {
-                if audio_pos >= audio.len() {
-                    match pass.next_audio() {
-                        Some(sample) => {
-                            audio_at = pts(&sample);
-                            let keep_from = elapsed.saturating_sub(Duration::from_secs_f64(BLOCK_FRAMES as f64 * frame_secs))
-                                .max(audio_from);
-                            let length = (sample.sample_count() as f64 * frame_secs).min(MAX_DURATION_SECS);
-                            if audio_at.saturating_add(Duration::from_secs_f64(length)) <= keep_from {
-                                continue;
-                            }
-                            pcm_into(&sample, &mut audio);
-                            audio_pos = 0;
-                            if audio_at < keep_from {
-                                let frames = ((keep_from - audio_at).as_secs_f64() / frame_secs) as usize;
-                                audio_pos = (frames * CHANNELS).min(audio.len()) & !1;
-                                audio_at += Duration::from_secs_f64((audio_pos / CHANNELS) as f64 * frame_secs);
-                            }
+        let elapsed = origin.elapsed();
+        // Audio: se entrega lo que cae antes de `elapsed + AUDIO_LEAD`.
+        let horizon = elapsed + AUDIO_LEAD;
+        while !audio_done {
+            if audio_pos >= audio.len() {
+                match pass.next_audio() {
+                    Some(sample) => {
+                        audio_at = pts(&sample);
+                        let keep_from = elapsed.saturating_sub(Duration::from_secs_f64(BLOCK_FRAMES as f64 * frame_secs))
+                            .max(audio_from);
+                        let length = (sample.sample_count() as f64 * frame_secs).min(MAX_DURATION_SECS);
+                        if audio_at.saturating_add(Duration::from_secs_f64(length)) <= keep_from {
                             continue;
                         }
-                        None => {
-                            audio_done = true;
-                            break;
+                        pcm_into(&sample, &mut audio);
+                        audio_pos = 0;
+                        if audio_at < keep_from {
+                            let frames = ((keep_from - audio_at).as_secs_f64() / frame_secs) as usize;
+                            audio_pos = (frames * CHANNELS).min(audio.len()) & !1;
+                            audio_at += Duration::from_secs_f64((audio_pos / CHANNELS) as f64 * frame_secs);
                         }
+                        continue;
+                    }
+                    None => {
+                        audio_done = true;
+                        break;
                     }
                 }
-                if audio_at >= horizon {
-                    break;
-                }
-                let frames_due = ((horizon - audio_at).as_secs_f64() / frame_secs).ceil() as usize;
-                let take = (frames_due * CHANNELS).min(audio.len() - audio_pos) & !1;
-                if take == 0 {
-                    break;
-                }
-                control.audio.push_interleaved(&audio[audio_pos..audio_pos + take], CHANNELS, origin.checked_add(audio_at));
-                audio_pos += take;
-                audio_at = audio_at.saturating_add(Duration::from_secs_f64((take / CHANNELS) as f64 * frame_secs));
+            }
+            if audio_at >= horizon {
+                break;
+            }
+            let frames_due = ((horizon - audio_at).as_secs_f64() / frame_secs).ceil() as usize;
+            let take = (frames_due * CHANNELS).min(audio.len() - audio_pos) & !1;
+            if take == 0 {
+                break;
+            }
+            control.audio.push_interleaved(&audio[audio_pos..audio_pos + take], CHANNELS, origin.checked_add(audio_at));
+            audio_pos += take;
+            audio_at = audio_at.saturating_add(Duration::from_secs_f64((take / CHANNELS) as f64 * frame_secs));
+            produced = true;
+        }
+        // Si el lector se atasca, sirve primero el PCM y salta imágenes ya
+        // sustituidas. Acota el trabajo de vídeo entre dos entregas de audio.
+        let video_budget = Instant::now() + Duration::from_millis(5);
+        while let Some(sample) = next_frame.take() {
+            let time = pts(&sample);
+            let elapsed = origin.elapsed();
+            if time > elapsed + VIDEO_LEAD {
+                next_frame = Some(sample);
+                break;
+            }
+            next_frame = pass.next_video();
+            if next_frame.as_ref().is_none_or(|next| pts(next) > origin.elapsed())
+                && let Some(image) = sample.image()
+                && let Some(when) = origin.checked_add(time)
+            {
+                slot.schedule(when, image);
                 produced = true;
             }
-            // Si el lector se atasca, sirve primero el PCM y salta imágenes ya
-            // sustituidas. Acota el trabajo de vídeo entre dos entregas de audio.
-            let video_budget = Instant::now() + Duration::from_millis(5);
-            while let Some(sample) = next_frame.take() {
-                let time = pts(&sample);
-                let elapsed = origin.elapsed();
-                if time > elapsed + VIDEO_LEAD {
-                    next_frame = Some(sample);
-                    break;
-                }
-                next_frame = pass.next_video();
-                if next_frame.as_ref().is_none_or(|next| pts(next) > origin.elapsed())
-                    && let Some(image) = sample.image()
-                    && let Some(when) = origin.checked_add(time)
-                {
-                    slot.schedule(when, image);
-                    produced = true;
-                }
-                if Instant::now() >= video_budget {
-                    break;
-                }
+            if Instant::now() >= video_budget {
+                break;
             }
-            if next_frame.is_none() && audio_done {
-                return None;
-            }
-            // Duerme hasta lo siguiente que toque (fotograma o bloque de audio).
-            let mut wake = MAX_WAIT;
-            if let Some(sample) = &next_frame {
-                wake = wake.min(pts(sample).saturating_sub(elapsed + VIDEO_LEAD));
-            }
-            if !audio_done {
-                // Se rellena cuando el audio entregado baja de `AUDIO_REFILL` por
-                // delante (se entrega hasta `AUDIO_LEAD`): unos 30 ms de sueño en
-                // vez de despertar cada 10 ms con el mismo margen de seguridad.
-                wake = wake.min(audio_at.saturating_sub(origin.elapsed() + AUDIO_REFILL));
-            }
-            Some(wake)
-        }) else {
+        }
+        if next_frame.is_none() && audio_done {
             break;
-        };
+        }
+        // Duerme hasta lo siguiente que toque (fotograma o bloque de audio).
+        let mut wake = MAX_WAIT;
+        if let Some(sample) = &next_frame {
+            wake = wake.min(pts(sample).saturating_sub(elapsed + VIDEO_LEAD));
+        }
+        if !audio_done {
+            // Se rellena cuando el audio entregado baja de `AUDIO_REFILL` por
+            // delante (se entrega hasta `AUDIO_LEAD`): unos 30 ms de sueño en
+            // vez de despertar cada 10 ms con el mismo margen de seguridad.
+            wake = wake.min(audio_at.saturating_sub(origin.elapsed() + AUDIO_REFILL));
+        }
         std::thread::sleep(wake.max(Duration::from_millis(1)));
     }
     if let Some(error) = pass.finish() {

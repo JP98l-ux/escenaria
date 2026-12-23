@@ -1,26 +1,32 @@
 # Development
 
-Requires macOS 14 or later and stable Rust.
+Requires Windows 10 or later (x64). Escenaria is built with the GNU toolchain: install Rust's `stable-x86_64-pc-windows-gnu` and [WinLibs](https://winlibs.com/) (MinGW-w64, it provides `gcc` and `windres`) and put its `bin` on `PATH`. Release builds also need `fxc.exe`, from the Windows SDK.
 
-```sh
-cargo run --release          # run
-cargo test                   # tests, including UI tests in a headless window (run them in debug)
-./scripts/bundle.sh          # build dist/Midulive.app, sign it and install it in /Applications
-./scripts/make-icon.py       # regenerate the pixel-art icon (resources/AppIcon.icns)
-./scripts/licenses.sh        # regenerate THIRD_PARTY_LICENSES.md after changing dependencies
-./scripts/release.sh 0.2.0   # publish a release (see below)
+```powershell
+cargo +stable-x86_64-pc-windows-gnu run --release
+cargo +stable-x86_64-pc-windows-gnu test --workspace   # includes UI tests in a headless window (run them in debug)
+./scripts/package-windows.ps1       # build dist/Escenaria-X.Y.Z-windows-x64.zip (portable)
+./scripts/make-icon.ps1             # regenerate the icons from resources/icon.svg (needs ffmpeg and Edge)
+sh ./scripts/licenses.sh            # regenerate THIRD_PARTY_LICENSES.md after changing dependencies
 ```
 
-`bundle.sh` signs with the **Developer ID Application** certificate in your keychain, or else the first code-signing identity (or `MIDULIVE_SIGN_IDENTITY`), so macOS keeps camera, mic and screen permissions between builds. If Midulive is open, the new build is installed as soon as you quit it.
+The platform layer is in `crates/platform/src/windows/` (Direct3D 11, Media Foundation, WASAPI, Windows.Graphics.Capture, WebView2, DPAPI). Things to know:
+
+- **WebView2Loader.dll** must sit next to `escenaria.exe`: browser sources load it from there at runtime (never from the working directory). `crates/platform/build.rs` copies it into `target/<profile>/` and the packaging script puts it in the zip. Without it everything else works. The WebView2 runtime itself ships with Windows 10/11.
+- **Icon and version info** are compiled from `build.rs` with `windres`; the DPI-aware manifest comes from GPUI. With the MSVC toolchain the app builds without icon (untested).
+- **Stream keys and tokens** are encrypted with DPAPI for the current Windows user (`dpapi:` prefix in the config file).
+- **Notifications can't be hidden from captures**: Windows.Graphics.Capture can't exclude windows from a monitor capture. Users turn on Do not disturb instead.
+- **Downscaling** a source to less than half its size can show moiré on fine lines: the Lanczos filter in the shader covers reductions of up to 2×.
+- The zip is not code-signed: SmartScreen warns the first time it is opened.
 
 ## Platform credentials
 
 Twitch and YouTube sign-in need OAuth apps of your own. They are not in the code, so a fork can't present itself as this app. Put them in `.env.local` (ignored by git); `build.rs` embeds them at compile time:
 
 ```sh
-MIDULIVE_TWITCH_CLIENT_ID=...
-MIDULIVE_YOUTUBE_CLIENT_ID=...
-MIDULIVE_YOUTUBE_CLIENT_SECRET=...
+ESCENARIA_TWITCH_CLIENT_ID=...
+ESCENARIA_YOUTUBE_CLIENT_ID=...
+ESCENARIA_YOUTUBE_CLIENT_SECRET=...
 ```
 
 Environment variables with the same names work too, at build time or at run time. If you create `.env.local` after a build, `touch build.rs`.
@@ -30,56 +36,26 @@ Environment variables with the same names work too, at build time or at run time
 
 ## Releases
 
-```sh
-./scripts/release.sh 0.2.0       # build, sign, notarize and publish v0.2.0
-./scripts/release.sh --dry-run   # only build and zip the current version in dist/
-```
-
-Releases are built and signed on the maintainer's Mac. No signing certificate or notarization key is stored on GitHub, and no CI builds releases.
-
-`release.sh` commits `chore(release): v0.2.0` and runs `scripts/package.sh`, which signs the app with the hardened runtime, notarizes it and staples the ticket. It then pushes the commit with the tag `v0.2.0` and creates the GitHub release with `Midulive-X.Y.Z-macos-arm64.zip`, its SHA-256 and notes grouped from the conventional commits since the previous tag. If anything fails before the push, it undoes the release commit.
-
-It needs, on that Mac:
-
-- The **Developer ID Application** certificate, with its private key, in the login keychain.
-- notarytool credentials in the keychain, saved once from an App Store Connect API key of the same team (the `.p8` can be deleted afterwards):
-
-  ```sh
-  xcrun notarytool store-credentials midulive --key AuthKey_XXXXXXXXXX.p8 --key-id XXXXXXXXXX --issuer <issuer-id>
-  ```
-
-  To use another profile name, set `MIDULIVE_NOTARY_PROFILE`.
-- `MIDULIVE_TWITCH_CLIENT_ID` in `.env.local` (see above), and `gh` signed in.
-
-Without the certificate or the profile, `--dry-run` still builds an ad-hoc signed app, but `release.sh` refuses to publish it.
-
-## Website
-
-[`web/`](../web) is the site at [midu.live](https://midu.live): plain HTML, CSS and JS, served by a static-assets Cloudflare Worker ([`web/cloudflare.config.ts`](../web/cloudflare.config.ts)). Cloudflare's Git integration (Workers Builds) publishes it on every push to `main` that touches `web/`. Preview it with any static server and publish it by hand with:
-
-```sh
-cd web && npx cf deploy .   # set CLOUDFLARE_ACCOUNT_ID if your login has several accounts
-```
+1. Set the new version in `Cargo.toml` and build once so `Cargo.lock` follows it.
+2. Check that `ESCENARIA_TWITCH_CLIENT_ID` is in `.env.local` (see above): the packaging script refuses to build without it.
+3. Run `./scripts/package-windows.ps1`. It leaves the zip and its SHA-256 in `dist/`.
+4. Commit, tag the commit `vX.Y.Z` and create a GitHub release with both files.
 
 ## Diagnostics
 
-The app logs to `~/Library/Logs/Midulive/midulive.log` (`MIDULIVE_LOG_DIR` to change it): streams starting and stopping, every destination's connections and reconnections, adaptive bitrate changes, devices and captures that reopen, and the exact thread and location of a crash. `MIDULIVE_CONFIG_DIR` uses an alternative settings folder.
+The app logs to `%LOCALAPPDATA%\Escenaria\Logs\escenaria.log` (`ESCENARIA_LOG_DIR` to change it): streams starting and stopping, every destination's connections and reconnections, adaptive bitrate changes, devices and captures that reopen, and the exact thread and location of a crash. `ESCENARIA_CONFIG_DIR` uses an alternative settings folder.
 
-`MIDULIVE_FAULTS` simulates failures to rehearse recovery (seconds after each capture starts; each happens once): `screen-stop`, `camera-stall`, `mic-stall`.
-
-```sh
-open -n -a /Applications/Midulive.app --env MIDULIVE_FAULTS=screen-stop=15,camera-stall=20,mic-stall=25
-```
+`ESCENARIA_FAULTS=gpu-lost=<seconds>` simulates losing the GPU that many seconds after the app starts, to rehearse recovery.
 
 End-to-end test without the UI (composites, encodes, records and streams):
 
-```sh
+```powershell
 cargo run -- --selftest --secs 5 rtmp://127.0.0.1:1935/live
 cargo run -- --selftest --list    # detected displays, windows, cameras and microphones
-MIDULIVE_FRAME_TIMINGS=1 cargo run --release -- --selftest --1080p60 --secs 10   # per-frame timings
+$env:ESCENARIA_FRAME_TIMINGS = 1; cargo run --release -- --selftest --1080p60 --secs 10   # per-frame timings
 ```
 
-Selftest options: `--hevc`, `--software`, `--flv`, `--camera`, `--mic`, `--display`, `--window <id>`, `--video <path>`, `--browser <url>`, `--effects`, `--remove-bg`, `--vertical`, `--late-vertical`, `--preview-vertical`, `--transition`, `--snapshot <file.png>`.
+Selftest options: `--hevc`, `--software`, `--flv`, `--camera`, `--mic`, `--display`, `--window <id>`, `--video <path>`, `--browser <url>`, `--effects`, `--vertical`, `--late-vertical`, `--preview-vertical`, `--transition`, `--snapshot <file.png>`.
 
 Long-running tests:
 
@@ -91,11 +67,11 @@ cargo test --release ui_frame_costs -- --ignored --nocapture               # CPU
 
 ## How it stays light
 
-- Capture, compositing, preview and encoding share the same IOSurface buffers: video never goes through the CPU. The Metal compositor writes NV12, the format the encoder takes.
+- Screen capture, compositing and hardware encoding share Direct3D 11 textures: the compositor writes NV12, the format the encoder takes. The preview is read back to memory at its on-screen size.
 - An unchanged scene isn't recomposited; a still web page doesn't count as a change.
-- Expensive work only exists while used: the vertical encoder, person segmentation and each web page. With no preview, stream or recording, screen capture drops to 1 fps and the camera eventually stops.
-- The preview renders at its on-screen size and pauses when the window is hidden. Window panels are cached views, so neither preview frames nor meters rebuild them (`vendor/gpui-pre` carries two GPUI performance patches, see its `MIDULIVE.md`).
-- Text, countdowns and chat messages are rasterized with CoreGraphics, off the compositing thread.
+- Expensive work only exists while used: the vertical encoder and each web page. Captures that wait off screen drop to a minimum frame rate, and unused cameras stop.
+- The preview pauses when the window is hidden. Window panels are cached views, so neither preview frames nor meters rebuild them (`vendor/gpui-pre` carries two GPUI performance patches, see its `MIDULIVE.md`).
+- Text, countdowns and chat messages are rasterized with Direct2D and DirectWrite, off the compositing thread.
 - Own RTMP/RTMPS client and MP4/FLV muxers, no ffmpeg. Each destination writes straight from the shared packet buffer.
 - Chat clients and dropped destinations sleep until there is something to do.
 
@@ -107,13 +83,13 @@ src/
   i18n.rs              English / Spanish UI text
   engine/
     core.rs            compositing thread (two canvases, transitions), encoding, adaptive bitrate, stats
-    compositor.rs      Metal → NV12 compositing (masks, borders, shadows, person cutout)
-    segment.rs         background removal with Vision
-    browser.rs         browser source (offscreen WKWebView)
-    devices.rs         ScreenCaptureKit (screen, window, audio) and AVFoundation (camera, mic)
-    video_encoder.rs   VideoToolbox (H.264 / HEVC)
+    compositor.rs      Direct3D 11 → NV12 compositing (masks, borders, shadows)
+    browser.rs         browser source (offscreen WebView2)
+    devices.rs         screen, window, camera and microphone capture
+    system_audio.rs    system audio, with the music apart if asked
+    video_encoder.rs   Media Foundation (H.264 / HEVC)
     enhanced.rs        Twitch Enhanced Broadcasting (multitrack Enhanced RTMP)
-    audio.rs           mixer and AAC (AudioToolbox)
+    audio.rs           mixer and AAC (Media Foundation)
     rtmp.rs, flv.rs    RTMP(S) client, FLV / AMF0
     output.rs          multistream fan-out with reconnection
     recorder.rs        MP4 / FLV recording
@@ -121,10 +97,10 @@ src/
   youtube/             OAuth (PKCE, local port), Data API, chat polling
   ui/                  GPUI interface
 vendor/gpui-pre/       GPUI 0.3.12 with performance patches (see its MIDULIVE.md)
-crates/platform/       safe wrappers over macOS frameworks: all `unsafe` FFI lives here
+crates/platform/       safe wrappers over the Windows APIs: all `unsafe` FFI lives here
 ```
 
-The app crate has no `unsafe` code: `src/main.rs` declares `#![forbid(unsafe_code)]`. Everything that needs it (C calls, Objective-C methods `objc2` doesn't cover yet, delegates, `CVPixelBuffer` memory) lives in `crates/platform`, with a `SAFETY` comment on every block (`cargo clippy -p midulive-platform -- -W clippy::undocumented_unsafe_blocks`).
+The app crate has no `unsafe` code: `src/main.rs` declares `#![forbid(unsafe_code)]`. Everything that needs it (Win32 and COM calls, COM callbacks, frame memory) lives in `crates/platform`, with a `SAFETY` comment on every block (`cargo clippy -p escenaria-platform -- -W clippy::undocumented_unsafe_blocks`).
 
 ## Translations
 
@@ -132,4 +108,4 @@ Every visible string carries both languages next to the code that uses it: `tr("
 
 ## Third-party licenses
 
-[`THIRD_PARTY_LICENSES.md`](../THIRD_PARTY_LICENSES.md) lists the licenses of every Rust crate in the app, the Lucide icons (ISC) and the trademark notice for platform logos; `bundle.sh` copies it into the app. Regenerate it with `./scripts/licenses.sh` (needs `cargo install --locked cargo-about --features cli`). `vendor/gpui-pre` is a copy of GPUI (Apache-2.0) with the changes described in its `MIDULIVE.md`.
+[`THIRD_PARTY_LICENSES.md`](../THIRD_PARTY_LICENSES.md) lists the licenses of every Rust crate in the app, the Lucide icons (ISC), the WebView2 loader (BSD-3-Clause) and the trademark notice for platform logos; the packaging script puts it in the zip. Regenerate it with `./scripts/licenses.sh` (needs `cargo install --locked cargo-about --version 0.9.3 --features cli`). `vendor/gpui-pre` is a copy of GPUI (Apache-2.0) with the changes described in its `MIDULIVE.md`.

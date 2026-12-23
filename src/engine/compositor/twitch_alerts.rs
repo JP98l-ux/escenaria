@@ -5,8 +5,7 @@
 //! los codificadores de Twitch (y el preview, donde la interfaz las marca).
 
 use super::*;
-use crate::config::{TwitchAlert, TwitchAlertEvent, TwitchAlertStyle};
-use platform::consts::NSFontDescriptorSystemDesignMonospaced;
+use crate::config::{TwitchAlert, TwitchAlertStyle};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -100,7 +99,7 @@ impl Compositor {
         let mut drawn = false;
         let image = self.cached(source, ImageDetail::TwitchAlert(alert.clone(), wrap), |this| {
             drawn = true;
-            appkit_text(|| this.rasterize_card_pooled(&alert_card(&alert, style, wrap)?))
+            text_context(|| this.rasterize_card_pooled(&alert_card(&alert, style, wrap)?))
         });
         // Lo que tarda en dibujarse no se descuenta de su entrada: no la empieza a saltos.
         if drawn && let Some(since) = &mut self.alert.since {
@@ -149,80 +148,10 @@ impl Compositor {
     }
 }
 
-fn alert_font(font: CountdownFont, size: f64, weight: f64) -> Retained<NSFont> {
-    let base = NSFont::systemFontOfSize_weight(size, weight);
-    let design = match font {
-        CountdownFont::System => return base,
-        CountdownFont::Mono => NSFontDescriptorSystemDesignMonospaced(),
-        CountdownFont::Rounded => NSFontDescriptorSystemDesignRounded(),
-        CountdownFont::Serif => NSFontDescriptorSystemDesignSerif(),
-    };
-    let Some(descriptor) = base.fontDescriptor().fontDescriptorWithDesign(design) else { return base };
-    NSFont::fontWithDescriptor_size(&descriptor, size).unwrap_or(base)
-}
-
-/// Tarjeta de la alerta: la foto del autor (o un círculo de su color con su
-/// inicial), su nombre y qué ha hecho, y debajo su mensaje partido en líneas de
-/// como mucho `max_width` píxeles.
-fn alert_card(alert: &TwitchAlert, style: &TwitchAlertStyle, max_width: f32) -> Option<Card> {
-    let size = style.size.clamp(8.0, 400.0) as f64;
-    let (pad_x, pad_y) = ((size * 0.7).round(), (size * 0.6).round());
-    let avatar = (size * 1.9).round();
-    let (beside, below) = ((size * 0.45).round(), (size * 0.4).round());
-    let name_font = alert_font(style.font, size, NSFontWeightBold());
-    let title_font = alert_font(style.font, size * 0.62, NSFontWeightSemibold());
-    let text_size = size * 0.72;
-    let text_font = alert_font(style.font, text_size, NSFontWeightMedium());
-    let initial_font = NSFont::boldSystemFontOfSize(size * 0.95);
-    let name = text_block(alert.name.trim(), &name_font, style.rgb)?;
-    let icon = match alert.event {
-        TwitchAlertEvent::Subscription | TwitchAlertEvent::Resubscription => "⭐",
-        TwitchAlertEvent::Gift => "🎁",
-    };
-    let title = text_block(&format!("{icon} {}", alert.title.trim()), &title_font, style.rgb);
-    let dims = |block: &TextBlock| (block.extent.size.width.ceil(), block.extent.size.height.ceil());
-    let (name_w, name_h) = dims(&name);
-    let (title_w, title_h) = title.as_ref().map_or((0.0, 0.0), dims);
-    let header_h = avatar.max(name_h + title_h);
-    let header_w = avatar + beside + name_w.max(title_w);
-    let (text, emotes) = if style.message { rich_text(&alert.text, &alert.emotes) } else { Default::default() };
-    let inner = (max_width as f64 - pad_x * 2.0).max(size * 4.0);
-    let lines = chat_lines(&text, text_size, inner, 0.0, |text| text_block(text, &text_font, style.rgb));
-    let lines_w = lines.iter().map(|line| line.width).fold(0.0, f64::max);
-    let lines_h: f64 = lines.iter().map(|line| line.height).sum();
-    let spacing = if lines.is_empty() { 0.0 } else { below };
-    let (w, h) = ((header_w.max(lines_w) + pad_x * 2.0).ceil(), (header_h + spacing + lines_h + pad_y * 2.0).ceil());
-    // Se coloca de arriba abajo; el origen de la tarjeta está abajo.
-    let at = |x: f64, top: f64, height: f64| CGPoint::new(x, h - top - height);
-    let alpha = style.bg_opacity.clamp(0.0, 1.0) as f64;
-    let mut fills = vec![Fill::whole((w, h), style.bg_rgb, alpha, size * CHAT_RADIUS)];
-    let (mut texts, mut images) = (Vec::new(), Vec::new());
-    let circle_top = pad_y + ((header_h - avatar) / 2.0).round();
-    let circle = CGRect::new(at(pad_x, circle_top, avatar), CGSize::new(avatar, avatar));
-    fills.push(Fill { rect: circle, rgb: alert.color, alpha: 1.0, radius: avatar / 2.0 });
-    if let Some(image) = alert.avatar.as_deref().and_then(platform::cg::decode_image) {
-        images.push(CardImage { image, rect: circle, radius: avatar / 2.0 });
-    } else if let Some(letter) = chat_initial(&alert.name).and_then(|c| text_block(&c, &initial_font, CHAT_BACKGROUND)) {
-        let (lw, lh) = dims(&letter);
-        let origin = at(pad_x + ((avatar - lw) / 2.0).round(), circle_top + ((avatar - lh) / 2.0).round(), lh);
-        texts.push((letter, origin));
-    }
-    // Nombre y título, juntos y centrados junto al círculo.
-    let left = pad_x + avatar + beside;
-    let top = pad_y + ((header_h - name_h - title_h) / 2.0).round();
-    texts.push((name, at(left, top, name_h)));
-    if let Some(title) = title {
-        texts.push((title, at(left, top + name_h, title_h)));
-    }
-    let mut card = Card { size: (w, h), fills, images, texts, shadow: 0.0 };
-    card.add_lines(lines, emotes, pad_x, pad_y + header_h + spacing);
-    Some(card)
-}
-
 /// Tamaño de la tarjeta de una alerta (para pruebas).
 #[cfg(test)]
 pub fn alert_size(alert: &TwitchAlert, style: &TwitchAlertStyle, max_width: f32) -> Option<(f32, f32)> {
-    appkit_text(|| alert_card(alert, style, max_width).map(|card| card.pixel_size()))
+    text_context(|| alert_card(alert, style, max_width).map(|card| card.pixel_size()))
 }
 
 #[cfg(test)]
@@ -252,61 +181,57 @@ mod tests {
 
     #[test]
     fn alerts_stay_out_of_the_common_frame() {
-        objc2::rc::autoreleasepool(|_| {
-            let mut comp = Compositor::new(MetalResources::prepare().unwrap());
-            comp.set_canvas(1920, 1080);
-            let scene = scene();
-            let start = Instant::now();
-            comp.set_clock(start);
-            assert_eq!(comp.compose(&scene, |_| None).len(), 1, "sin alerta, sólo el color");
-            assert!(comp.take_twitch_layers().is_none());
+        let mut comp = Compositor::new(GpuResources::prepare().unwrap());
+        comp.set_canvas(1920, 1080);
+        let scene = scene();
+        let start = Instant::now();
+        comp.set_clock(start);
+        assert_eq!(comp.compose(&scene, |_| None).len(), 1, "sin alerta, sólo el color");
+        assert!(comp.take_twitch_layers().is_none());
 
-            comp.set_twitch_alert(Some(alert(1)));
-            assert!(comp.animating(), "entra animada");
-            comp.set_clock(start + Duration::from_secs(1));
-            let layers = comp.compose(&scene, |_| None);
-            assert_eq!(layers.len(), 1, "la alerta no entra en el frame común");
-            let twitch = comp.take_twitch_layers().expect("capas de Twitch");
-            assert_eq!(twitch.layers.len(), 2, "sombra y tarjeta");
-            assert!(!twitch.preview_only);
-            assert!(comp.take_twitch_layers().is_none(), "se toman una vez");
+        comp.set_twitch_alert(Some(alert(1)));
+        assert!(comp.animating(), "entra animada");
+        comp.set_clock(start + Duration::from_secs(1));
+        let layers = comp.compose(&scene, |_| None);
+        assert_eq!(layers.len(), 1, "la alerta no entra en el frame común");
+        let twitch = comp.take_twitch_layers().expect("capas de Twitch");
+        assert_eq!(twitch.layers.len(), 2, "sombra y tarjeta");
+        assert!(!twitch.preview_only);
+        assert!(comp.take_twitch_layers().is_none(), "se toman una vez");
 
-            // Se renderiza encima de la salida común, como en el bucle de render.
-            let out = comp.render(&layers, Target::Program).unwrap();
-            let mut variant = vec![comp.full_layer(out, 1.0)];
-            variant.extend(twitch.layers);
-            assert!(comp.render(&variant, Target::Program).is_some());
+        // Se renderiza encima de la salida común, como en el bucle de render.
+        let out = comp.render(&layers, Target::Program).unwrap();
+        let mut variant = vec![comp.full_layer(out, 1.0)];
+        variant.extend(twitch.layers);
+        assert!(comp.render(&variant, Target::Program).is_some());
 
-            // Al quitarla sale animada y después ya no se pinta.
-            comp.set_twitch_alert(None);
-            assert!(comp.shows_twitch_alert());
-            comp.set_clock(start + Duration::from_secs(3));
-            comp.compose(&scene, |_| None);
-            assert!(comp.take_twitch_layers().is_none());
-            assert!(!comp.shows_twitch_alert());
-        });
+        // Al quitarla sale animada y después ya no se pinta.
+        comp.set_twitch_alert(None);
+        assert!(comp.shows_twitch_alert());
+        comp.set_clock(start + Duration::from_secs(3));
+        comp.compose(&scene, |_| None);
+        assert!(comp.take_twitch_layers().is_none());
+        assert!(!comp.shows_twitch_alert());
     }
 
     #[test]
     fn test_alerts_are_preview_only_and_ignore_the_filters() {
-        objc2::rc::autoreleasepool(|_| {
-            let mut comp = Compositor::new(MetalResources::prepare().unwrap());
-            comp.set_canvas(1920, 1080);
-            let mut scene = scene();
-            let SourceKind::TwitchAlerts(style) = &mut scene.sources[1].kind else { unreachable!() };
-            style.subscriptions = false;
-            let start = Instant::now();
-            comp.set_clock(start);
-            comp.set_twitch_alert(Some(alert(1)));
-            comp.set_clock(start + Duration::from_secs(1));
-            comp.compose(&scene, |_| None);
-            assert!(comp.take_twitch_layers().is_none(), "esta fuente no muestra suscripciones");
+        let mut comp = Compositor::new(GpuResources::prepare().unwrap());
+        comp.set_canvas(1920, 1080);
+        let mut scene = scene();
+        let SourceKind::TwitchAlerts(style) = &mut scene.sources[1].kind else { unreachable!() };
+        style.subscriptions = false;
+        let start = Instant::now();
+        comp.set_clock(start);
+        comp.set_twitch_alert(Some(alert(1)));
+        comp.set_clock(start + Duration::from_secs(1));
+        comp.compose(&scene, |_| None);
+        assert!(comp.take_twitch_layers().is_none(), "esta fuente no muestra suscripciones");
 
-            comp.set_twitch_alert(Some(Arc::new(TwitchAlert { test: true, ..(*alert(2)).clone() })));
-            comp.set_clock(start + Duration::from_secs(2));
-            comp.compose(&scene, |_| None);
-            assert!(comp.take_twitch_layers().expect("la prueba sí se ve").preview_only);
-        });
+        comp.set_twitch_alert(Some(Arc::new(TwitchAlert { test: true, ..(*alert(2)).clone() })));
+        comp.set_clock(start + Duration::from_secs(2));
+        comp.compose(&scene, |_| None);
+        assert!(comp.take_twitch_layers().expect("la prueba sí se ve").preview_only);
     }
 
     #[test]

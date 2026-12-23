@@ -3,6 +3,9 @@
 //! El preview vive en su propia vista: sólo ella se repinta a 30/60 fps; el
 //! resto de la ventana queda cacheado y no consume CPU mientras no cambie.
 
+mod macro_keys;
+pub use macro_keys::MacroLearning;
+
 use super::clipboard::{self, Clip};
 use super::dialogs;
 use super::history::{self, History};
@@ -20,7 +23,7 @@ use super::{
 };
 use super::{Scene1, Scene2, Scene3, Scene4, Scene5, Scene6, Scene7, Scene8, Scene9};
 use crate::config::{
-    Canvas, Config, Countdown, CountdownState, CountdownStyle, Crop, Destination, MouseAction, MouseBinding, Platform,
+    Canvas, Config, Countdown, CountdownState, CountdownStyle, Crop, Destination, BindingAction, MouseBinding, Platform,
     Rect, Scene, Source,
     FRAME_RATES, SourceKind, TRANSITION_DURATIONS, TransitionKind, now_ms,
 };
@@ -47,15 +50,16 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use arrayvec::ArrayVec;
-use std::cell::Cell;
+use super::preview_paint::PreviewPainter;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-/// `MIDULIVE_DEBUG_UI`: traza ticks y repintados del preview. Se lee una vez
+/// `ESCENARIA_DEBUG_UI`: traza ticks y repintados del preview. Se lee una vez
 /// (consultar el entorno en cada frame toma un cerrojo global y reserva memoria).
 fn debug_ui() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("MIDULIVE_DEBUG_UI").is_some());
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("ESCENARIA_DEBUG_UI").is_some());
     *ON
 }
 
@@ -159,7 +163,7 @@ pub struct MainView {
     /// Pantallas conectadas en la última comprobación (`sync_displays`).
     displays_seen: Vec<u32>,
     clipboard: Option<Clip>,
-    /// Panel con el que se interactuó por última vez: decide qué copia ⌘C.
+    /// Panel con el que se interactuó por última vez: decide qué copia Ctrl+C.
     target: EditTarget,
     /// Cuentas atrás de todas las escenas y si se ven ahora mismo.
     countdowns_shown: HashMap<u64, bool>,
@@ -192,6 +196,11 @@ pub struct MainView {
     mouse_hook: Option<::platform::input::MouseButtonHook>,
     /// Ajustes → Ratón espera a que se pulse el botón que se va a asignar.
     pub mouse_learning: bool,
+    /// Captura del teclado de macros; se crea al elegir el teclado.
+    macro_keyboard: Option<::platform::keyboard::MacroKeyboard>,
+    /// Ventana principal, donde se atienden las teclas de macros.
+    macro_window: Option<AnyWindowHandle>,
+    pub macro_learning: MacroLearning,
     /// Escena en pantalla y la anterior, para «volver a la escena de antes».
     scene_now: u64,
     scene_before: Option<u64>,
@@ -305,6 +314,9 @@ impl MainView {
             running_countdowns: Vec::new(),
             mouse_hook: None,
             mouse_learning: false,
+            macro_keyboard: None,
+            macro_window: None,
+            macro_learning: MacroLearning::Off,
             scene_now: active_scene,
             scene_before: None,
             _subs: subs,
@@ -317,7 +329,7 @@ impl MainView {
     pub(super) fn tick(&mut self, cx: &mut Context<Self>) {
         self.sync_displays(cx);
         let stats = self.engine.stats();
-        // Los dispositivos se consultan en segundo plano: AVFoundation puede
+        // Los dispositivos se consultan en segundo plano: el sistema puede
         // tardar mientras se conecta uno (Bluetooth, USB) y aquí congelaría la
         // ventana. Lo leído llega en el siguiente tick.
         let probed = self.device_probe.lock().take();
@@ -325,11 +337,9 @@ impl MainView {
         if !self.probing.swap(true, std::sync::atomic::Ordering::AcqRel) {
             let (engine, slot, probing) = (self.engine.clone(), self.device_probe.clone(), self.probing.clone());
             cx.background_spawn(async move {
-                objc2::rc::autoreleasepool(|_| {
-                    // Sigue al micro elegido cuando se enchufa y vuelve al predeterminado si se desenchufa.
-                    engine.check_audio_devices();
-                    *slot.lock() = Some((devices::list_microphones(), devices::default_microphone()));
-                });
+                // Sigue al micro elegido cuando se enchufa y vuelve al predeterminado si se desenchufa.
+                engine.check_audio_devices();
+                *slot.lock() = Some((devices::list_microphones(), devices::default_microphone()));
                 probing.store(false, std::sync::atomic::Ordering::Release);
             })
             .detach();
@@ -636,7 +646,7 @@ impl MainView {
         cx.notify();
     }
 
-    /// Al cambiar las pantallas conectadas, pone al día las capturas: macOS da
+    /// Al cambiar las pantallas conectadas, pone al día las capturas: Windows da
     /// otro id a la que se apaga y vuelve, y se reconoce por su UUID. Las de
     /// antes, sin UUID, lo toman de la pantalla que tienen si está conectada.
     /// No es una edición: no deja paso de deshacer.
@@ -704,7 +714,7 @@ impl MainView {
         self.clipboard.is_some()
     }
 
-    /// ⌘C: la fuente seleccionada si se estaba trabajando con fuentes; si no, la escena activa.
+    /// Ctrl+C: la fuente seleccionada si se estaba trabajando con fuentes; si no, la escena activa.
     fn copy_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.selected.filter(|_| self.target == EditTarget::Sources) {
             Some(id) => self.copy_source(id, window, cx),
@@ -729,7 +739,7 @@ impl MainView {
         cx.notify();
     }
 
-    /// ⌘V: una escena se pega tras la activa; una fuente, encima de todo en la escena activa.
+    /// Ctrl+V: una escena se pega tras la activa; una fuente, encima de todo en la escena activa.
     pub fn paste(&mut self, cx: &mut Context<Self>) {
         match self.clipboard.clone() {
             Some(Clip::Scene(scene)) => self.paste_scene(&scene, cx),
@@ -756,14 +766,14 @@ impl MainView {
         self.scene_changed(cx);
     }
 
-    /// Clic en una fila de escena: la activa y hace que ⌘C copie escenas.
+    /// Clic en una fila de escena: la activa y hace que Ctrl+C copie escenas.
     fn focus_scene(&mut self, id: u64, cx: &mut Context<Self>) {
         self.target = EditTarget::Scenes;
         self.select_scene(id, cx);
         cx.notify();
     }
 
-    /// Clic en una fila de fuente: la selecciona y hace que ⌘C copie fuentes.
+    /// Clic en una fila de fuente: la selecciona y hace que Ctrl+C copie fuentes.
     fn focus_source(&mut self, id: u64, cx: &mut Context<Self>) {
         self.target = EditTarget::Sources;
         self.selected = Some(id);
@@ -874,30 +884,37 @@ impl MainView {
         }
     }
 
-    pub fn run_mouse_action(&mut self, action: MouseAction, cx: &mut Context<Self>) {
+    pub fn run_mouse_action(&mut self, action: BindingAction, cx: &mut Context<Self>) {
         match action {
-            MouseAction::NextScene => self.step_scene(1, cx),
-            MouseAction::PreviousScene => self.step_scene(-1, cx),
-            MouseAction::LastScene => self.last_scene(cx),
-            MouseAction::Scene(id) => {
+            BindingAction::NextScene => self.step_scene(1, cx),
+            BindingAction::PreviousScene => self.step_scene(-1, cx),
+            BindingAction::LastScene => self.last_scene(cx),
+            BindingAction::Scene(id) => {
                 if self.config.scenes.iter().any(|s| s.id == id) {
                     self.select_scene(id, cx);
                 }
             }
-            MouseAction::ToggleMic => {
+            BindingAction::ToggleMic => {
                 self.config.audio.mic_muted = !self.config.audio.mic_muted;
                 self.audio_changed(cx);
             }
-            MouseAction::ToggleSystemAudio => {
+            BindingAction::ToggleSystemAudio => {
                 self.config.audio.system_muted = !self.config.audio.system_muted;
                 self.audio_changed(cx);
             }
-            MouseAction::ToggleCountdowns => self.toggle_countdowns(cx),
-            MouseAction::ClearChatHighlight => {
+            BindingAction::ToggleMusicSplit => {
+                self.config.audio.music_split = !self.config.audio.music_split;
+                self.audio_changed(cx);
+            }
+            BindingAction::ToggleCountdowns => self.toggle_countdowns(cx),
+            BindingAction::ClearChatHighlight => {
                 if self.chat_highlight.is_some() {
                     self.show_chat_highlight(None, cx);
                 }
             }
+            // Sólo se asignan a teclas de macros, que las atienden con la ventana
+            // (`macro_keys`): un botón del ratón nunca las tiene.
+            BindingAction::ToggleStream | BindingAction::ToggleRecord | BindingAction::SendShortcut(_) => {}
         }
     }
 
@@ -906,7 +923,7 @@ impl MainView {
         if self.mouse_learning {
             self.mouse_learning = false;
             if !self.config.mouse_buttons.iter().any(|b| b.button == button) {
-                self.config.mouse_buttons.push(MouseBinding { button, action: MouseAction::NextScene });
+                self.config.mouse_buttons.push(MouseBinding { button, action: BindingAction::NextScene });
             }
             self.apply_mouse_buttons(cx);
             self.settings_changed(cx);
@@ -933,14 +950,7 @@ impl MainView {
         cx.refresh_windows();
     }
 
-    /// Ajustes → General: los avisos de macOS no salen en las capturas.
-    pub fn set_hide_notifications(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.config.hide_notifications = on;
-        self.engine.set_hide_notifications(on);
-        self.settings_changed(cx);
-    }
-
-    pub fn set_mouse_action(&mut self, button: i64, action: MouseAction, cx: &mut Context<Self>) {
+    pub fn set_mouse_action(&mut self, button: i64, action: BindingAction, cx: &mut Context<Self>) {
         if let Some(binding) = self.config.mouse_buttons.iter_mut().find(|b| b.button == button) {
             binding.action = action;
             self.settings_changed(cx);
@@ -953,8 +963,7 @@ impl MainView {
         self.settings_changed(cx);
     }
 
-    /// El tap se crea al asignar el primer botón (y entonces macOS pide el
-    /// permiso de Accesibilidad); después sólo cambia qué botones captura.
+    /// El gancho se crea al asignar el primer botón; después sólo cambia qué botones captura.
     fn apply_mouse_buttons(&mut self, cx: &mut Context<Self>) {
         let wanted = self.mouse_learning || !self.config.mouse_buttons.is_empty();
         // En los tests no se toca el ratón del sistema.
@@ -978,7 +987,7 @@ impl MainView {
         }
     }
 
-    /// Atajos ⌘1…⌘9.
+    /// Atajos Ctrl+1…Ctrl+9.
     fn select_scene_index(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(id) = self.config.scenes.get(index).map(|s| s.id) {
             self.select_scene(id, cx);
@@ -1002,6 +1011,15 @@ impl MainView {
         }
         self.config.active_scene = copy.id;
         self.config.scenes.push(copy);
+        self.selected = None;
+        self.scene_changed(cx);
+    }
+
+    /// Añade escenas importadas y deja activa la primera de ellas.
+    pub fn add_imported_scenes(&mut self, scenes: Vec<Scene>, cx: &mut Context<Self>) {
+        let Some(first) = scenes.first().map(|s| s.id) else { return };
+        crate::obs_import::append_scenes(&mut self.config.scenes, scenes);
+        self.config.active_scene = first;
         self.selected = None;
         self.scene_changed(cx);
     }
@@ -1245,7 +1263,7 @@ impl MainView {
 
     // ----- interacción con el preview (coordenadas de lienzo) -----
 
-    /// `crop_modifier` (⌥): las esquinas recortan en vez de escalar. Los
+    /// `crop_modifier` (Alt): las esquinas recortan en vez de escalar. Los
     /// tiradores laterales siempre recortan las fuentes que lo admiten.
     fn preview_mouse_down(&mut self, pos: (f32, f32), handle_radius: f32, crop_modifier: bool, cx: &mut Context<Self>) {
         self.target = EditTarget::Sources;
@@ -1425,31 +1443,11 @@ impl MainView {
         pages
     }
 
-    /// Abre `live_pages` en una ventana nueva de Helium.
-    fn open_live_pages(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let pages = self.live_pages(cx);
-        if pages.is_empty() {
-            return;
+    /// Abre `live_pages` en el navegador predeterminado.
+    fn open_live_pages(&self, _: &mut Window, cx: &mut Context<Self>) {
+        for page in self.live_pages(cx) {
+            cx.open_url(&page);
         }
-        let mut open = std::process::Command::new("/usr/bin/open");
-        // `-n`: con Helium ya abierto, `open` ignoraría los argumentos; Helium los pasa a su instancia.
-        open.args(["-n", "-a", "Helium", "--args", "--new-window"]).args(pages);
-        let opened = cx.background_spawn(async move { open.output() });
-        cx.spawn_in(window, async move |this, cx| {
-            let error = match opened.await {
-                Ok(out) if out.status.success() => return,
-                Ok(out) => String::from_utf8_lossy(&out.stderr).trim().to_string(),
-                Err(e) => e.to_string(),
-            };
-            this.update_in(cx, |_, window, cx| {
-                window.push_notification(
-                    Notification::error(error).title(tr("No se pudo abrir Helium", "Couldn't open Helium")),
-                    cx,
-                );
-            })
-            .ok();
-        })
-        .detach();
     }
 
     /// Lo que conviene revisar antes de emitir: micrófono silenciado o sin
@@ -1551,6 +1549,8 @@ impl Shell {
     pub fn new(config: Config, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (engine, preview_rx) = Engine::new(&config);
         let main = cx.new(|cx| MainView::new(config, engine.clone(), cx));
+        let handle = window.window_handle();
+        main.update(cx, |m, cx| m.attach_macro_window(handle, cx));
         let top = cx.new(|cx| TopBar::new(main.clone(), cx));
         let meters = cx.new(|cx| Meters::new(engine.clone(), cx));
         let meter_slots = MeterSlots::default();
@@ -1584,7 +1584,7 @@ impl Shell {
             }),
             cx.observe(&meters, |_, _, cx| cx.notify()),
         ];
-        // Al cambiar de app con ⌘ pulsado no llega la suelta de la tecla.
+        // Al cambiar de app con Ctrl pulsado no llega la suelta de la tecla.
         cx.observe_window_activation(window, |this: &mut Self, window, cx| {
             if !window.is_window_active() {
                 this.dock.update(cx, |dock, cx| dock.set_scene_hints(false, cx));
@@ -1597,7 +1597,7 @@ impl Shell {
             shell.update(cx, |s, cx| s.request_close(window, cx)).ok();
             false
         });
-        // El menú y ⌘Q también funcionan con el foco en un diálogo de ajustes.
+        // El menú y Ctrl+Q también funcionan con el foco en un diálogo de ajustes.
         let shell = cx.weak_entity();
         App::on_action(cx, move |_: &super::Quit, cx| {
             let shell = shell.clone();
@@ -1669,7 +1669,7 @@ impl Shell {
         self.close_state = CloseState::Confirming;
         let answer = window.prompt(
             PromptLevel::Warning,
-            tr("¿Quieres salir de Midulive?", "Quit Midulive?"),
+            tr("¿Quieres salir de Escenaria?", "Quit Escenaria?"),
             Some(detail),
             &[
                 PromptButton::cancel(tr("Cancelar", "Cancel")),
@@ -1795,7 +1795,7 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.close_state == CloseState::Stopping {
             return v_flex().size_full().bg(cx.theme().background).items_center().justify_center()
-                .child(tr("Cerrando Midulive…", "Closing Midulive…")).into_any_element();
+                .child(tr("Cerrando Escenaria…", "Closing Escenaria…")).into_any_element();
         }
         let main = &self.main;
         let top_style = StyleRefinement::default().w_full().h(px(TOP_HEIGHT)).flex_none();
@@ -1803,7 +1803,7 @@ impl Render for Shell {
         v_flex()
             .size_full()
             .bg(cx.theme().background)
-            .key_context("Midulive")
+            .key_context("Escenaria")
             .track_focus(&self.focus)
             // Arrastre del borde superior del panel inferior: cambia su altura.
             .on_drag_move(cx.listener(|this, ev: &DragMoveEvent<DockResize>, _, cx| {
@@ -1820,8 +1820,8 @@ impl Render for Shell {
             }))
             .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _, cx| {
                 let m = ev.modifiers;
-                let only_cmd = m.platform && !(m.shift || m.alt || m.control);
-                this.dock.update(cx, |dock, cx| dock.set_scene_hints(only_cmd, cx));
+                let only_ctrl = m.control && !(m.shift || m.alt || m.platform);
+                this.dock.update(cx, |dock, cx| dock.set_scene_hints(only_ctrl, cx));
             }))
             .on_action(on(main, |m, _: &OpenSettings, window, cx| settings::open(m, window, cx)))
             .on_action(on(main, |_, _: &ShowAbout, window, cx| super::about::open(window, cx)))
@@ -2016,7 +2016,7 @@ impl Render for TopBar {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(div().font_bold().text_sm().child("Midulive"))
+                    .child(div().font_bold().text_sm().child("Escenaria"))
                     .child(div().text_color(theme.muted_foreground).text_xs().child("/"))
                     .child(div().text_sm().text_color(theme.muted_foreground).child(m.config.active_scene().name.clone())),
             )
@@ -2111,7 +2111,7 @@ impl Render for TopBar {
                                     .ghost()
                                     .small()
                                     .icon(lucide("undo-2"))
-                                    .tooltip(tr("Deshacer (⌘Z)", "Undo (⌘Z)"))
+                                    .tooltip(tr("Deshacer (Ctrl+Z)", "Undo (Ctrl+Z)"))
                                     .disabled(!m.can_undo())
                                     .on_click(on(&main, |m, _: &ClickEvent, _, cx| m.undo(cx))),
                             )
@@ -2120,7 +2120,7 @@ impl Render for TopBar {
                                     .ghost()
                                     .small()
                                     .icon(lucide("redo-2"))
-                                    .tooltip(tr("Rehacer (⇧⌘Z)", "Redo (⇧⌘Z)"))
+                                    .tooltip(tr("Rehacer (Ctrl+Shift+Z)", "Redo (Ctrl+Shift+Z)"))
                                     .disabled(!m.can_redo())
                                     .on_click(on(&main, |m, _: &ClickEvent, _, cx| m.redo(cx))),
                             ),
@@ -2130,8 +2130,17 @@ impl Render for TopBar {
                             .ghost()
                             .small()
                             .icon(IconName::Settings)
-                            .tooltip(tr("Ajustes (⌘,)", "Settings (⌘,)"))
+                            .tooltip(tr("Ajustes (Ctrl+,)", "Settings (Ctrl+,)"))
                             .on_click(on(&main, |m, _: &ClickEvent, window, cx| settings::open(m, window, cx))),
+                    ))
+                    // Sin menú de aplicación no habría otra forma de ver los avisos legales.
+                    .child(own_clicks(
+                        Button::new("open-about")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Info)
+                            .tooltip(tr("Acerca de Escenaria", "About Escenaria"))
+                            .on_click(|_, window, cx| super::about::open(window, cx)),
                     )),
             )
     }
@@ -2145,6 +2154,7 @@ struct PreviewView {
     main: Entity<MainView>,
     engine: Engine,
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    painter: Rc<RefCell<PreviewPainter>>,
     #[cfg(test)]
     renders: usize,
     _subs: [Subscription; 2],
@@ -2272,6 +2282,7 @@ impl PreviewView {
             main,
             engine,
             bounds: Rc::new(Cell::new(None)),
+            painter: Rc::default(),
             #[cfg(test)]
             renders: 0,
             _subs,
@@ -2425,6 +2436,7 @@ impl Render for PreviewView {
 
         let engine = self.engine.clone();
         let bounds_cell = self.bounds.clone();
+        let painter = self.painter.clone();
         let accent = palette::accent();
         div()
             .id("stage")
@@ -2484,7 +2496,7 @@ impl Render for PreviewView {
                             move |_, rects, window, cx| {
                                 for (canvas, rect) in &rects {
                                     if let Some((_, frame)) = frames.iter().find(|(c, _)| c == canvas) {
-                                        window.paint_surface(*rect, frame.0.clone());
+                                        painter.borrow_mut().paint(window, *canvas, *rect, frame);
                                     }
                                 }
                                 if rects.len() > 1 {
@@ -2585,7 +2597,7 @@ struct Dock {
     /// Señal en el micrófono y en el audio del sistema, y si el micro llega
     /// saturado, al último repintado.
     live: (bool, bool, bool),
-    /// ⌘ pulsado: las escenas muestran su atajo (⌘1…⌘9).
+    /// Ctrl pulsado: las escenas muestran su atajo (Ctrl+1…Ctrl+9).
     scene_hints: bool,
     /// Botón de emisión: cuánto lleva pulsado (ver `Hold`).
     hold: Hold,
@@ -3041,8 +3053,8 @@ pub fn preflight_problems(config: &Config, mic_live: bool, health: &[(u64, Frame
     } else if audio.mic_enabled && !mic_live {
         problems.push(
             tr(
-                "El micrófono no recibe señal: revisa que esté conectado y que Midulive tenga permiso.",
-                "The microphone has no signal: check that it's connected and that Midulive has permission.",
+                "El micrófono no recibe señal: revisa que esté conectado y que Escenaria tenga permiso.",
+                "The microphone has no signal: check that it's connected and that Escenaria has permission.",
             )
             .into(),
         );
@@ -3060,7 +3072,8 @@ pub fn preflight_problems(config: &Config, mic_live: bool, health: &[(u64, Frame
             FrameHealth::Ok => {}
         }
     }
-    for dest in config.destinations.iter().filter(|d| d.enabled) {
+    problems.extend(config.relay_problem());
+    for dest in config.destinations.iter().filter(|d| d.enabled && !config.routed_by_relay(d)) {
         if dest.key.trim().is_empty() {
             problems.push(trf!("{}: falta la clave de emisión.", "{}: stream key missing.", dest.name));
         } else if dest.server.trim().is_empty() {
@@ -3167,6 +3180,10 @@ impl Dock {
             .child(tool("scene-add", IconName::Plus, tr("Nueva escena", "New scene")).on_click(on(main, |m, _: &ClickEvent, _, cx| m.add_scene(cx))))
             .child(tool("scene-dup", IconName::Copy, tr("Duplicar escena", "Duplicate scene")).on_click(on(main, |m, _: &ClickEvent, _, cx| m.duplicate_scene(cx))))
             .child(
+                tool("scene-import", IconName::FolderOpen, tr("Importar escenas (OBS)…", "Import scenes (OBS)…"))
+                    .on_click(on(main, |m, _: &ClickEvent, window, cx| dialogs::import_scenes(m, window, cx))),
+            )
+            .child(
                 tool("scene-rename", AppIcon::Pencil.icon(), tr("Renombrar escena", "Rename scene"))
                     .on_click(on(main, |m, _: &ClickEvent, window, cx| dialogs::rename_scene(m, window, cx))),
             )
@@ -3199,7 +3216,7 @@ impl Dock {
                 )
                 .child(div().flex_1().min_w_0().truncate().text_sm().child(scene.name.clone()))
                 .when(self.scene_hints && ix < 9, |el| {
-                    el.child(div().text_xs().text_color(theme.muted_foreground).child(format!("⌘{}", ix + 1)))
+                    el.child(div().text_xs().text_color(theme.muted_foreground).child(format!("Ctrl+{}", ix + 1)))
                 })
                 .context_menu({
                     let weak = main.downgrade();
@@ -3211,6 +3228,9 @@ impl Dock {
             let weak = main.downgrade();
             move |menu, _, _| {
                 menu.item(menu_item(&weak, tr("Nueva escena", "New scene"), |m, _, cx| m.add_scene(cx)))
+                    .item(menu_item(&weak, tr("Importar escenas (OBS)…", "Import scenes (OBS)…"), |m, window, cx| {
+                        dialogs::import_scenes(m, window, cx)
+                    }))
                     .item(menu_item(&weak, tr("Pegar", "Paste"), |m, _, cx| m.paste(cx)).action(Box::new(PasteItem)).disabled(!can_paste))
             }
         });
@@ -3442,7 +3462,7 @@ impl Dock {
             .tooltip(tr("Dispositivo de entrada", "Input device"))
             .dropdown_menu(move |mut menu, _, cx| {
                 // Usa la caché refrescada cada segundo en segundo plano para no bloquear
-                // el hilo de la UI en CoreAudio al abrir el menú.
+                // el hilo de la UI consultando dispositivos al abrir el menú.
                 let (mics, default, current) = weak
                     .read_with(cx, |m, _| (m.mics.clone(), m.default_mic.clone(), m.config.audio.mic_device.clone()))
                     .unwrap_or_default();
@@ -3576,15 +3596,12 @@ impl Dock {
             .child(channel(
                 "mute-system",
                 tr("Audio del sistema", "System audio"),
-                // No hay dispositivo que elegir: se captura la mezcla de todo el Mac.
+                // No hay dispositivo que elegir: se captura la mezcla de todo el equipo.
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .truncate()
-                    .child(tr(
-                        "Todo lo que suena en el Mac (excepto Midulive)",
-                        "Everything playing on the Mac (except Midulive)",
-                    ))
+                    .child(tr("Todo lo que suena en el equipo (excepto Escenaria)", "Everything playing on the computer (except Escenaria)"))
                     .into_any_element(),
                 audio.system_enabled,
                 audio.system_muted,
@@ -3617,13 +3634,15 @@ impl Dock {
         // Una señal vertical sigue siéndolo aunque el lienzo esté apagado (se enciende con ella).
         let canvas = if dest.needs_vertical() { Canvas::Vertical } else { m.config.dest_canvas(dest) };
         // Twitch con Enhanced Broadcasting lleva sus propios codificadores.
-        let enhanced = dest.uses_enhanced(&m.config);
+        let routed = m.config.routed_by_relay(dest);
+        let relay = dest.id == crate::relay::RELAY_DEST_ID;
+        let enhanced = dest.uses_enhanced(&m.config) && !routed;
         let enhanced_state = if enhanced && m.stats.streaming { m.stats.enhanced.clone() } else { None };
         let hevc_unsupported = !enhanced
             && canvas == Canvas::Main
             && m.config.output.encoder.is_hevc()
-            && !dest.platform.supports_hevc();
-        let over_bitrate = !enhanced && m.config.canvas_bitrate(canvas) > dest.platform.max_bitrate_kbps();
+            && (relay || !dest.platform.supports_hevc());
+        let over_bitrate = !enhanced && m.config.canvas_bitrate(canvas) > m.config.dest_max_bitrate_kbps(dest);
         let (status, status_color, detail): (String, Hsla, Option<String>) = match stat.and_then(|s| Some((s, s.state.clone()?))) {
             Some((s, DestState::Live)) => {
                 let dropped = if s.dropped_frames > 0 {
@@ -3666,6 +3685,9 @@ impl Dock {
             ),
             Some((_, DestState::Failed(error))) => ("Error".into(), palette::live(), Some(error)),
             Some((_, DestState::Stopped)) => (tr("Detenido", "Stopped").into(), theme.muted_foreground, None),
+            None if routed && dest.enabled => {
+                (tr("Vía Multistream Relay", "Via Multistream Relay").into(), theme.muted_foreground, None)
+            }
             None if !dest.is_configured() => {
                 (tr("Falta la clave de emisión", "Stream key missing").into(), theme.muted_foreground, None)
             }
@@ -3743,6 +3765,8 @@ impl Dock {
                 Switch::new(("dest-switch", ix))
                     .small()
                     .checked(dest.enabled)
+                    // El del relay se enciende y apaga en Ajustes → Emisión.
+                    .disabled(relay)
                     .on_change(on(main, move |m, on: &bool, window, cx| m.set_destination_enabled(id, *on, window, cx))),
             )
     }
@@ -3759,8 +3783,13 @@ impl Dock {
                 tool("dest-config", IconName::Settings2, tr("Configurar destinos", "Set up destinations"))
                     .on_click(on(main, |m, _: &ClickEvent, window, cx| settings::open(m, window, cx))),
             );
-        let rows: Vec<_> =
-            m.config.destinations.iter().enumerate().map(|(ix, d)| self.destination_row(ix, d, m, cx)).collect();
+        // Emitiendo vía relay, su señal encabeza la lista (las que cubre salen como «vía relay»).
+        let relay = m.config.relay.stream_via_relay.then(|| m.config.relay.ingest_destination());
+        let rows: Vec<_> = relay
+            .iter()
+            .map(|d| self.destination_row(usize::MAX, d, m, cx))
+            .chain(m.config.destinations.iter().enumerate().map(|(ix, d)| self.destination_row(ix, d, m, cx)))
+            .collect();
         panel("Destinos", "Destinations", actions, v_flex().size_full().p_1().overflow_y_scrollbar().children(rows), cx)
     }
 
@@ -3770,7 +3799,7 @@ impl Dock {
         let theme = cx.theme();
         let streaming = m.stats.streaming;
         let recording = m.stats.recording;
-        let active = m.config.destinations.iter().filter(|d| d.enabled && d.is_configured()).count();
+        let active = m.config.stream_destinations().len();
         let stream = hold_button(
             "toggle-stream",
             if streaming { Icon::new(IconName::Square) } else { AppIcon::Radio.icon() },
@@ -3972,7 +4001,7 @@ fn status_bar(main: &Entity<MainView>, cx: &App) -> Div {
         .dests
         .iter()
         .filter_map(|d| {
-            let name = &m.config.destinations.iter().find(|c| c.id == d.id)?.name;
+            let name = m.config.stream_dest_name(d.id)?;
             let pct = if d.total_frames > 0 { d.dropped_frames as f64 * 100. / d.total_frames as f64 } else { 0. };
             Some(format!("{name}: {} / {} ({pct:.1} %)", d.dropped_frames, d.total_frames))
         })

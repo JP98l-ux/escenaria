@@ -1,25 +1,25 @@
-# Midulive guide
+# Escenaria guide
 
 ## Getting started
 
-1. Open **Settings → Stream** (`⌘,`), paste the stream key of each platform and turn it on. For Twitch and YouTube, **Connect** fills it in for you.
+1. Open **Settings → Stream** (`Ctrl+,`), paste the stream key of each platform and turn it on. For Twitch and YouTube, **Connect** fills it in for you.
 2. Add sources with **+** in the Sources panel. Drag them in the preview to move and resize (they snap to edges and center; hold `Shift` to resize freely).
-3. Hold **Start Streaming** until it fills up (or press `⇧⌘S`). Stopping works the same way.
+3. Hold **Start Streaming** until it fills up (or press `Ctrl+Shift+S`). Stopping works the same way.
 
-macOS asks for camera, microphone and screen recording permission the first time each one is used.
+If a camera or microphone doesn't show up, check that desktop apps are allowed to use it in Windows **Settings → Privacy & security**.
 
 ## Shortcuts
 
 | Keys | Action |
 | --- | --- |
-| `⇧⌘S` | Start / stop streaming |
-| `⇧⌘R` | Start / stop recording |
-| `⌘1` … `⌘9` | Switch scene |
-| `⌘,` | Settings |
-| `⌘Z` / `⇧⌘Z` | Undo / redo |
-| `⌘C` / `⌘V` | Copy / paste a scene or source |
+| `Ctrl+Shift+S` | Start / stop streaming |
+| `Ctrl+Shift+R` | Start / stop recording |
+| `Ctrl+1` … `Ctrl+9` | Switch scene |
+| `Ctrl+,` | Settings |
+| `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / redo |
+| `Ctrl+C` / `Ctrl+V` | Copy / paste a scene or source |
 | Arrows | Nudge the selected source |
-| `⌘+` / `⌘-` | Chat text size |
+| `Ctrl++` / `Ctrl+-` | Chat text size |
 
 ## Destinations
 
@@ -34,6 +34,8 @@ macOS asks for camera, microphone and screen recording permission the first time
 
 The **Destinations** switches work mid-stream: turning one on joins it right away, turning one off asks first and the rest keep streaming. A destination that drops retries after 1, 2, 4 and 8 s, then every 10 s.
 
+To upload a single stream to your own server and let it reach Twitch, Kick and YouTube, see [Multistream Relay](RELAY.md).
+
 ## Vertical canvas
 
 Turn it on in **Settings → Video** (1080×1920, 720×1280 or 4:5). It has its own position, crop and visibility for every source, and is encoded separately. In **Settings → Stream**, pick which destinations get it (Instagram and TikTok switch to it automatically). The top bar switches which canvas the preview shows and edits. Recording always uses the main canvas.
@@ -42,10 +44,11 @@ Turn it on in **Settings → Video** (1080×1920, 720×1280 or 4:5). It has its 
 
 ## Twitch
 
-- **Connect to Twitch** (Settings → Stream → Twitch) opens the browser to authorize Midulive; no password is ever typed in the app. The stream key, chat and stream info (title, category, tags, language) appear in the side panel.
-- **Enhanced Broadcasting**: Twitch picks the qualities it wants for your Mac; Midulive encodes them all on the Media Engine and sends them over one connection. With **Dual Format** it also sends the vertical canvas.
+- **Connect to Twitch** (Settings → Stream → Twitch) opens the browser to authorize Escenaria; no password is ever typed in the app. The stream key, chat and stream info (title, category, tags, language) appear in the side panel.
+- **Enhanced Broadcasting**: Twitch picks the qualities it wants for your computer; Escenaria encodes them all on the GPU and sends them over one connection. With **Dual Format** it also sends the vertical canvas.
 - **Test mode**: Twitch receives the stream (Enhanced Broadcasting included) but doesn't publish it or notify followers. Check the result in Twitch Inspector.
 - Chat moderation commands (`/ban`, `/slow`, `/raid`…) autocomplete as you type.
+- **Separate the music** (Settings → Audio, needs system audio): music from the chosen app (Spotify by default) plays live, but isn't saved in recordings or in the Twitch VOD. The VOD part needs Enhanced Broadcasting, which sends Twitch a second audio track without the music; without it, the VOD keeps the music. Turn it on or off at any time, also mid-stream, or assign it to a mouse button or macro key.
 
 ## YouTube
 
@@ -59,35 +62,38 @@ Turn it on in **Settings → Video** (1080×1920, 720×1280 or 4:5). It has its 
 
 ## Effects and sources
 
-- **Effects** for any source with an image: rounded or circular mask, border, shadow and **background removal** for cameras (no green screen).
+- **Effects** for any source with an image: rounded or circular mask, border and shadow.
 - **Scenes** switch with a cut, fade or fade through black, from 150 ms to 1.5 s.
 - **Browser source**: any `http(s)` URL or local HTML file, with a transparent background and custom CSS, at 10–60 fps. It only runs while visible in some scene. Page audio is not captured.
-- **Screen captures leave out macOS notifications** (banners and Notification Center), so a private message never shows up on stream or in a recording. You still see them. Turn it off in Settings → General.
+- **Screen captures include Windows notifications**: turn on **Do not disturb** (Settings → System → Notifications) before you go live.
 
 ## Recording
 
-`⇧⌘R` records to MP4 or FLV, reusing the stream's encoded video (no second encode). The MP4 is finalized every few minutes, so a crash or power cut keeps everything up to that point. Recording stops cleanly if less than 2 GB of disk space is left.
+`Ctrl+Shift+R` records to MP4 or FLV, reusing the stream's encoded video (no second encode). The MP4 is finalized every few minutes, so a crash or power cut keeps everything up to that point. Recording stops cleanly if less than 2 GB of disk space is left.
 
 ## Staying live
 
 - **Adaptive bitrate**: if your upload can't keep up, the bitrate drops until the network recovers, then climbs back. A single slow destination drops frames without hurting the others.
-- Cameras, microphones, screen and system audio captures reopen by themselves if macOS stops them or a device is unplugged. A lost encoder session is recreated without cutting the stream.
+- Cameras, microphones, screen and system audio captures reopen by themselves if Windows stops them or a device is unplugged. A lost encoder session is recreated without cutting the stream.
 - **Pre-flight checks** warn about a muted or silent mic, a black source or a destination without a key.
 - **Controls → Resync audio and video** flushes the send queues and restarts from a keyframe.
 - The status bar shows GPU usage and whether compositing and encoding really run on the GPU and hardware. Click it for details and one-click fixes.
 
 ## Importing from OBS
 
-With Midulive closed:
+With Escenaria closed, in a terminal opened in its folder:
 
-```sh
-/Applications/Midulive.app/Contents/MacOS/midulive --import-obs --dry-run   # preview
-/Applications/Midulive.app/Contents/MacOS/midulive --import-obs             # import
+```powershell
+.\escenaria.exe --import-obs --dry-run   # preview
+.\escenaria.exe --import-obs             # import
 ```
 
 Imports the active OBS profile and scene collection: canvas, encoder, bitrates, recording folder, stream service, Aitum Multistream outputs, microphone and the main canvas's scenes and sources. Your previous settings are backed up first, and a report lists anything without an equivalent. `--obs-dir <folder>` reads another OBS installation.
 
+To add an overlay pack's scenes without touching anything else, use **Import scenes (OBS)…** in the Scenes panel and pick the pack's exported scene collection (`.json`). Its scenes are added after yours (repeated names get a number), and local pages that moved are looked up next to the `.json`. Game captures become a capture of the main display.
+
 ## Files
 
-- Settings: `~/Library/Application Support/Midulive/config.json` (permissions `600`: it holds your stream keys).
-- Log: `~/Library/Logs/Midulive/midulive.log`.
+- Settings: `%APPDATA%\Escenaria\config.json`. Stream keys and tokens are encrypted for your Windows user: on another computer or account you have to enter them again.
+- Coming from Midulive: the first time it opens, Escenaria copies Midulive's settings if it finds them. Midulive keeps its own.
+- Log: `%LOCALAPPDATA%\Escenaria\Logs\escenaria.log`.

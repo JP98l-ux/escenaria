@@ -1,9 +1,11 @@
 [package]
-name = "midulive"
+name = "escenaria"
 version = "0.2.0"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false
+# «Acerca de» lo enlaza como código fuente (la GPL-3.0 pide ofrecerlo).
+repository = "https://github.com/JP98l-ux/escenaria"
 
 [dependencies]
 anyhow = "1.0.104"
@@ -13,22 +15,15 @@ bytes = "1.12.1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 crossbeam-channel = "0.5.17"
 dirs = "7.0.0"
-dispatch2 = "0.3.1"
 getrandom = "0.3"
 gpui-kit = "0.10.0"
+# El preview se sube a GPUI como imagen (misma versión que ya usa GPUI).
+image = { version = "=0.25.10", default-features = false }
 log = "0.4.35"
-objc2 = "0.6"
-objc2-app-kit = "0.3"
-objc2-core-foundation = "0.3"
-objc2-core-graphics = "0.3"
-objc2-core-image = "0.3"
-objc2-core-media = "0.3"
-objc2-core-video = { version = "0.3", features = ["objc2-io-surface"] }
-objc2-foundation = "0.3"
-objc2-metal = { version = "0.3", features = ["objc2-io-surface"] }
+# Supresión de ruido del micro (RNNoise en Rust puro; sin el binario ni dasp).
+nnnoiseless = { version = "=0.5.2", default-features = false }
 parking_lot = "0.13.0"
-platform = { package = "midulive-platform", path = "crates/platform" }
-rustix = { version = "1", features = ["event", "fs"] }
+platform = { package = "escenaria-platform", path = "crates/platform" }
 rustls = "0.23"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -57,6 +52,11 @@ opt-level = 2
 # siguen en opt-level 2 (heredan `profile.dev.package."*"`) y la suite tarda lo mismo.
 [profile.test]
 opt-level = 0
+
+# El escalado NV12 por CPU de los codificadores de Windows necesita optimizarse
+# incluso en los tests: sin ello una pista 1080×1920 no llega a tiempo real.
+[profile.test.package.escenaria-platform]
+opt-level = 2
 
 [profile.release]
 opt-level = 3

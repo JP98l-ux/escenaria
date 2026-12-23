@@ -49,6 +49,8 @@ pub struct Plan {
     pub tracks: Vec<TrackPlan>,
     /// Aviso de Twitch que no impide emitir.
     pub warning: Option<String>,
+    /// Twitch acepta una pista de audio aparte para el VOD (ver `engine::music`).
+    pub vod_audio: bool,
 }
 
 impl Plan {
@@ -90,52 +92,38 @@ pub fn request(key: &str, canvases: &[CanvasInfo]) -> Result<Plan> {
 }
 
 fn post_body(key: &str, canvases: &[CanvasInfo]) -> serde_json::Value {
-    let cpu = sysctl_string("machdep.cpu.brand_string").unwrap_or_else(|| "Apple Silicon".into());
-    let total = sysctl_u64("hw.memsize").unwrap_or(0);
-    let free = sysctl_u64("vm.page_free_count").unwrap_or(0).saturating_mul(sysctl_u64("hw.pagesize").unwrap_or(16384));
-    let (os_version_string, release) = objc2::rc::autoreleasepool(|_| {
-        let info = objc2_foundation::NSProcessInfo::processInfo();
-        let version = info.operatingSystemVersion();
-        let release = match version.majorVersion {
-            14 => "Sonoma",
-            15 => "Sequoia",
-            26 => "Tahoe",
-            _ => "unknown",
-        };
-        (info.operatingSystemVersionString().to_string(), release)
-    });
+    let host = platform::host::host_info();
     json!({
         "service": "IVS",
         "schema_version": "2025-01-25",
         "authentication": key,
         "client": {
-            "name": "midulive",
+            "name": "escenaria",
             "version": env!("CARGO_PKG_VERSION"),
             "supported_codecs": ["h264", "h265"],
         },
         "capabilities": {
             "cpu": {
-                "physical_cores": sysctl_u64("hw.physicalcpu").unwrap_or(1),
-                "logical_cores": sysctl_u64("hw.logicalcpu").unwrap_or(1),
+                "physical_cores": host.physical_cores,
+                "logical_cores": host.logical_cores,
                 "speed": null,
-                "name": cpu,
+                "name": host.cpu,
             },
-            "memory": { "total": total, "free": free },
+            "memory": { "total": host.total_memory, "free": host.free_memory },
             "gaming_features": null,
             "system": {
-                "version": os_version_string,
-                "name": "macOS",
+                "version": host.os_version,
+                "name": host.os_name,
                 "build": 0,
-                "release": release,
+                "release": host.os_release,
                 "revision": "",
                 "bits": 64,
                 "arm": cfg!(target_arch = "aarch64"),
                 "armEmulation": false,
             },
-            // Apple Silicon: la GPU es la del SoC (vendor_id 0x106b es Apple).
             "gpu": [{
-                "model": cpu,
-                "vendor_id": 0x106b,
+                "model": host.gpu_model,
+                "vendor_id": host.gpu_vendor_id,
                 "device_id": 0,
                 "dedicated_video_memory": 0,
                 "shared_system_memory": 0,
@@ -145,7 +133,8 @@ fn post_body(key: &str, canvases: &[CanvasInfo]) -> serde_json::Value {
         "preferences": {
             "maximum_aggregate_bitrate": null,
             "maximum_video_tracks": null,
-            "vod_track_audio": false,
+            // Con la música separable, el VOD lleva su propia mezcla.
+            "vod_track_audio": super::music::SUPPORTED,
             "composition_gpu_index": 0,
             "audio_samples_per_sec": 48000,
             "audio_channels": 2,
@@ -171,6 +160,14 @@ struct Config {
     status: Option<Status>,
     ingest_endpoints: Vec<Endpoint>,
     encoder_configurations: Vec<EncoderConfiguration>,
+    audio_configurations: AudioConfigurations,
+}
+
+/// Sólo interesa si hay pista de VOD: el audio se codifica con los ajustes propios.
+#[derive(Deserialize, Debug, Default)]
+#[serde(default)]
+struct AudioConfigurations {
+    vod: Option<Vec<serde_json::Value>>,
 }
 
 #[derive(Deserialize, Debug, Default)]
@@ -256,7 +253,7 @@ fn plan(config: Config, user_key: &str, canvases: &[CanvasInfo]) -> Result<Plan>
     if config.encoder_configurations.is_empty() {
         bail!("{}", tr("Twitch no ha devuelto calidades que codificar", "Twitch returned no qualities to encode"));
     }
-    // RTMPS si lo ofrece (Midulive cifra igual que con la ingesta normal).
+    // RTMPS si lo ofrece (Escenaria cifra igual que con la ingesta normal).
     let endpoint = ["RTMPS", "RTMP"]
         .iter()
         .find_map(|p| config.ingest_endpoints.iter().find(|e| e.protocol.eq_ignore_ascii_case(p)))
@@ -316,20 +313,20 @@ fn plan(config: Config, user_key: &str, canvases: &[CanvasInfo]) -> Result<Plan>
         bail!("{}", tr("Demasiadas calidades", "Too many qualities"));
     }
     let warning = (result == "warning").then_some(message).flatten();
-    Ok(Plan { server: server.to_string(), key, tracks, warning })
+    let vod_audio = super::music::SUPPORTED && config.audio_configurations.vod.is_some_and(|vod| !vod.is_empty());
+    Ok(Plan { server: server.to_string(), key, tracks, warning, vod_audio })
 }
 
-/// Tipo de codificador que pide Twitch → el de VideoToolbox equivalente. Sólo los de
-/// VideoToolbox (o el códec a secas): un x264 no se puede cumplir por hardware.
+/// Tipo de codificador que pide Twitch (el identificador de OBS en Windows, o el
+/// códec a secas) → el equivalente por hardware. Un x264 no se puede cumplir así.
 fn encoder_kind(requested: &str) -> Option<EncoderKind> {
-    let t = requested.to_ascii_lowercase();
-    let codec = match t.strip_prefix("com.apple.videotoolbox.videoencoder.") {
-        Some(rest) => rest.rsplit('.').next().unwrap_or_default(),
-        None => t.as_str(),
-    };
-    match codec {
-        "hevc" | "h265" => Some(EncoderKind::HevcHardware),
-        "avc" | "h264" => Some(EncoderKind::H264Hardware),
+    match requested.to_ascii_lowercase().as_str() {
+        "hevc" | "h265" | "obs_nvenc_hevc_tex" | "jim_hevc_nvenc" | "h265_texture_amf" | "obs_qsv11_hevc" => {
+            Some(EncoderKind::HevcHardware)
+        }
+        "avc" | "h264" | "obs_nvenc_h264_tex" | "jim_nvenc" | "h264_texture_amf" | "obs_qsv11" | "obs_qsv11_v2" => {
+            Some(EncoderKind::H264Hardware)
+        }
         _ => None,
     }
 }
@@ -352,20 +349,12 @@ fn with_config_id(key: &str, user_key: &str, config_id: &str) -> String {
     if params.is_empty() { base.to_string() } else { format!("{base}?{}", params.join("&")) }
 }
 
-fn sysctl_string(name: &str) -> Option<String> {
-    platform::process::sysctl_string(name)
-}
-
-fn sysctl_u64(name: &str) -> Option<u64> {
-    platform::process::sysctl_u64(name)
-}
-
 // ---------- Intercalado ----------
 
 /// Cuánto se espera de entrada a una pista atrasada antes de enviar sin ella.
 const MAX_WAIT: Duration = Duration::from_millis(250);
 /// Hasta dónde crece esa espera si una pista llega tarde una y otra vez (un
-/// Media Engine muy cargado): unos cientos de ms más de latencia en Twitch
+/// codificador muy cargado): unos cientos de ms más de latencia en Twitch
 /// son mejor que una calidad congelada pidiendo keyframes que también llegan tarde.
 const MAX_WAIT_CAP: Duration = Duration::from_secs(1);
 const WAIT_DECAY_AFTER: Duration = Duration::from_secs(60);
@@ -472,7 +461,7 @@ mod tests {
         ]
     }
 
-    /// Respuesta real de Twitch (Dual Format) con la clave cambiada.
+    /// Respuesta de Twitch (Dual Format) con la clave cambiada.
     const DUAL: &str = r#"{
         "meta": {"schema_version": "2025-01-25", "service": "IVS", "config_id": "abc-123"},
         "ingest_endpoints": [
@@ -480,10 +469,10 @@ mod tests {
             {"protocol": "RTMPS", "url_template": "rtmps://ingest.global-contribute.live-video.net/app/{stream_key}", "authentication": "live_server"}
         ],
         "encoder_configurations": [
-            {"type": "com.apple.videotoolbox.videoencoder.ave.avc", "width": 1920, "height": 1080, "canvas_index": 0,
+            {"type": "obs_nvenc_h264_tex", "width": 1920, "height": 1080, "canvas_index": 0,
              "framerate": {"numerator": 60, "denominator": 1},
              "settings": {"bitrate": 7500, "bframes": false, "keyint_sec": 2, "profile": "main", "rate_control": "CBR"}},
-            {"type": "com.apple.videotoolbox.videoencoder.ave.hevc", "width": 1080, "height": 1920, "canvas_index": 1,
+            {"type": "obs_nvenc_hevc_tex", "width": 1080, "height": 1920, "canvas_index": 1,
              "framerate": {"numerator": 30, "denominator": 1},
              "settings": {"bitrate": 5000, "bframes": false, "keyint_sec": 2, "profile": "main", "rate_control": "CBR"}}
         ],
@@ -503,6 +492,19 @@ mod tests {
         assert_eq!((plan.tracks[1].canvas, plan.tracks[1].divisor), (Canvas::Vertical, 2));
         assert_eq!(plan.total_kbps(), 12_500);
         assert_eq!(plan.summary(), "1080p H.264 · 1080p HEVC");
+        assert!(!plan.vod_audio, "«vod» vacío: sin pista de VOD");
+    }
+
+    #[test]
+    fn pista_de_vod_si_twitch_la_acepta() {
+        let with_vod = DUAL.replace(
+            r#""vod": []"#,
+            r#""vod": [{"codec": "aac", "track_id": 1, "channels": 2, "settings": {"bitrate": 160}}]"#,
+        );
+        let config: Config = serde_json::from_str(&with_vod).unwrap();
+        assert_eq!(plan(config, "k", &canvases()).unwrap().vod_audio, crate::engine::music::SUPPORTED);
+        let body = post_body("k", &canvases());
+        assert_eq!(body["preferences"]["vod_track_audio"], crate::engine::music::SUPPORTED);
     }
 
     #[test]
@@ -517,7 +519,7 @@ mod tests {
         assert!(plan(config, "k", &canvases()).is_err());
         let mut config: Config = serde_json::from_str(DUAL).unwrap();
         config.encoder_configurations[0].kind = "obs_x264".into();
-        assert!(plan(config, "k", &canvases()).is_err(), "sólo codificadores por hardware de VideoToolbox");
+        assert!(plan(config, "k", &canvases()).is_err(), "sólo codificadores por hardware");
     }
 
     #[test]
@@ -529,7 +531,7 @@ mod tests {
     #[test]
     fn el_cuerpo_lleva_los_lienzos() {
         let body = post_body("k", &canvases());
-        assert_eq!(body["client"]["name"], "midulive");
+        assert_eq!(body["client"]["name"], "escenaria");
         assert_eq!(body["preferences"]["canvases"][1]["height"], 1920);
         assert!(body["capabilities"]["memory"]["total"].as_u64().unwrap() > 0);
     }

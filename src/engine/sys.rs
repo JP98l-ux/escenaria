@@ -1,6 +1,5 @@
-//! Utilidades comunes sobre CoreFoundation / CoreVideo.
+//! Utilidades comunes sobre los buffers de imagen.
 
-pub use platform::cf::{as_cfdict, dict, set_bool};
 pub use platform::cv::{BufferPool, ColorMatrix, PixelBuffer};
 
 /// Rejilla común de presentación. Calcula cada límite desde el origen para que
@@ -27,13 +26,16 @@ pub fn now_ns() -> u64 {
 /// ¿La imagen es negra (o casi)? Muestrea una rejilla de 48×27 puntos del plano
 /// de luma (NV12) o de los colores (BGRA): barato, sólo para avisos.
 pub fn is_black(frame: &PixelBuffer) -> bool {
-    use objc2_core_video::kCVPixelFormatType_32BGRA;
     let (w, h) = (frame.width(), frame.height());
     if w == 0 || h == 0 {
         return false;
     }
+    // La captura de pantalla vive en la GPU: ella misma mira de vez en cuando si es negra.
+    if let Some(black) = frame.black_hint() {
+        return black;
+    }
     let planar = frame.is_planar();
-    if !planar && frame.pixel_format() != kCVPixelFormatType_32BGRA {
+    if !planar && frame.pixel_format() != platform::cv::format::BGRA {
         return false;
     }
     let Some(lock) = frame.lock_read() else { return false };

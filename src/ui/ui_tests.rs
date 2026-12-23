@@ -18,7 +18,7 @@ fn frame(window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
 
 fn test_config() -> Config {
     // Perfil aislado: nunca toca la configuración real ni abre dispositivos.
-    let dir = std::env::temp_dir().join(format!("midulive-ui-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("escenaria-ui-test-{}", std::process::id()));
     crate::config::use_test_dir(dir);
     let mut config = Config::default();
     config.audio.mic_enabled = false;
@@ -473,7 +473,7 @@ fn dragging_crop_handles() {
     assert_eq!(crop, Crop { left: 100., ..Crop::default() });
     assert_eq!(moved, (150., 100., 910., 540.));
 
-    // Esquina inferior derecha con ⌥: recorta los dos lados a la vez.
+    // Esquina inferior derecha con Alt: recorta los dos lados a la vez.
     let (moved, crop) = drag_crop(RIGHT | BOTTOM, (-80., -40.), native, rect, Crop::default());
     assert_eq!(crop, Crop { right: 160., bottom: 80., ..Crop::default() });
     assert_eq!(moved, (100., 100., 880., 500.));
@@ -712,10 +712,6 @@ fn status_bar_fps_menu_changes_the_frame_rate(cx: &mut TestAppContext) {
         let eco = m.config.video.eco_preview;
         m.toggle_eco_preview(cx);
         assert_eq!(m.config.video.eco_preview, !eco);
-        assert!(m.config.hide_notifications, "activado por defecto");
-        m.set_hide_notifications(false, cx);
-        assert!(!m.config.hide_notifications);
-        m.set_hide_notifications(true, cx);
         let path = m.engine.start_record(&m.config).unwrap();
         m.set_fps(24, cx);
         assert_eq!(m.config.video.fps, 60, "no cambia mientras se graba");

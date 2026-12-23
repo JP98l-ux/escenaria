@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod browser;
+pub mod browser_page;
 pub mod capture;
 pub mod compositor;
 pub mod core;
@@ -8,11 +9,14 @@ pub mod enhanced;
 pub mod flv;
 pub mod gpu;
 pub mod media;
+pub mod monitor;
+pub mod music;
+pub mod noise;
 pub mod output;
 pub mod recorder;
 pub mod rtmp;
-pub mod segment;
 pub mod sys;
+mod system_audio;
 pub mod video_encoder;
 pub mod voice;
 
@@ -27,7 +31,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 pub(super) fn frame_timings_enabled() -> bool {
-    std::env::var_os("MIDULIVE_FRAME_TIMINGS").is_some_and(|v| v == "1")
+    std::env::var_os("ESCENARIA_FRAME_TIMINGS").is_some_and(|v| v == "1")
 }
 
 /// Arranca la captura de vídeo para `key`. La sesión se detiene al soltar el valor devuelto.
@@ -46,8 +50,8 @@ pub fn start_capture(
             let target = ScreenTarget::Display { display: display.clone(), cursor: *cursor };
             Arc::new(ScreenCapture::start(target, Some(slot), None, video, Some(consuming.clone())))
         }
-        CaptureKey::Window(id) => {
-            let target = ScreenTarget::Window(*id);
+        CaptureKey::Window(window) => {
+            let target = ScreenTarget::Window(window.clone());
             Arc::new(ScreenCapture::start(target, Some(slot), None, video, Some(consuming.clone())))
         }
         CaptureKey::Camera(device) => {
@@ -60,11 +64,21 @@ pub fn start_capture(
     }
 }
 
+/// Baja al mínimo el ritmo de una captura de pantalla o ventana abierta que no
+/// se ve (o lo restaura). Las demás siguen igual.
+pub fn set_capture_standby(session: &(dyn Any + Send + Sync), standby: bool) {
+    if let Some(capture) = session.downcast_ref::<devices::ScreenCapture>() {
+        capture.set_standby(standby);
+    }
+}
+
 pub fn start_mic(device: Option<&str>, input: Arc<AudioInput>) -> Option<Arc<dyn Any + Send + Sync>> {
     Some(Arc::new(devices::AvCapture::microphone(device, input)))
 }
 
-pub fn start_system_audio(input: Arc<AudioInput>) -> Option<Arc<dyn Any + Send + Sync>> {
-    let video = VideoSettings::default();
-    Some(Arc::new(devices::ScreenCapture::start(devices::ScreenTarget::SystemAudio, None, Some(input), &video, None)))
+/// Audio del sistema hacia `mixer.system` y, con la música separada
+/// (ver `music`), la música hacia `mixer.music`.
+pub fn start_system_audio(mixer: &audio::Mixer, split: &Arc<music::MusicSplit>) -> Option<Arc<dyn Any + Send + Sync>> {
+    let capture = system_audio::SystemAudio::start(mixer.system.clone(), mixer.music.clone(), split.clone());
+    Some(Arc::new(capture))
 }

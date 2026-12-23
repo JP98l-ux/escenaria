@@ -66,7 +66,6 @@ fn media_source_editors_render(cx: &mut TestAppContext) {
         let mut source = config.new_source(name, kind);
         source.visible = false; // El editor funciona sin arrancar la captura ni el reproductor.
         source.effects.mask = Mask::Rounded;
-        source.effects.remove_background = true;
         source.effects.shadow = true;
         let id = source.id;
         config.scenes[0].sources.push(source);

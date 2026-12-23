@@ -959,7 +959,7 @@ mod tests {
     }
 
     fn config_with_accounts() -> Config {
-        let dir = std::env::temp_dir().join(format!("midulive-chat-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("escenaria-chat-test-{}", std::process::id()));
         crate::config::use_test_dir(dir);
         let mut config = Config::default();
         config.audio.mic_enabled = false;
@@ -1247,10 +1247,10 @@ mod tests {
         let mut cx = VisualTestContext::from_window(handle, cx);
         let height = |cx: &mut VisualTestContext| cx.debug_bounds("chat-line-on-stream").unwrap().size.height;
         let normal = height(&mut cx);
-        cx.simulate_keystrokes("cmd-+ cmd-= cmd-+");
-        assert!(height(&mut cx) > normal, "⌘+ agranda la letra");
-        cx.simulate_keystrokes("cmd-- cmd-- cmd--");
-        assert_eq!(height(&mut cx), normal, "⌘- la reduce");
+        cx.simulate_keystrokes("ctrl-+ cmd-= cmd-+");
+        assert!(height(&mut cx) > normal, "Ctrl++ agranda la letra");
+        cx.simulate_keystrokes("ctrl-- cmd-- cmd--");
+        assert_eq!(height(&mut cx), normal, "Ctrl+- la reduce");
 
         // La X de la tarjeta, cuando el motor ya la ha colocado en el lienzo.
         let start = std::time::Instant::now();
@@ -1347,7 +1347,7 @@ mod tests {
 
         // El formulario se rellena con la información del canal de Twitch.
         panel.read_with(cx, |p, cx| {
-            assert_eq!(p.title.read(cx).value().as_ref(), "Programando Midulive");
+            assert_eq!(p.title.read(cx).value().as_ref(), "Programando Escenaria");
             assert_eq!(p.tags.read(cx).value().as_ref(), "Español, programacion");
             assert_eq!(p.category_pick.as_ref().map(|c| c.id.as_str()), Some("1469308723"));
         });

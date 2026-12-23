@@ -1,3 +1,9 @@
+# Escenaria
+
+> Based on Midulive by midudev (https://github.com/midudev/midulive)
+
+Escenaria is a modified version of Midulive, first changed in December 2026: it was ported to Windows, macOS support was removed, and it has fixes and a new name and icon. It is not the official Midulive and is not endorsed by its author. It is distributed under the same license and additional terms as Midulive, reproduced below.
+
 # Midulive
 
 Copyright © 2026 Miguel Ángel Durán (midudev) — <https://github.com/midudev/midulive>

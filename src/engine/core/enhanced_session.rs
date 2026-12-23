@@ -1,6 +1,6 @@
 //! Twitch Enhanced Broadcasting dentro de la sesión de emisión: la
 //! configuración se pide a Twitch en segundo plano, se crea un codificador por
-//! calidad (todos leen la salida ya compuesta de su lienzo; VideoToolbox
+//! calidad (todos leen la salida ya compuesta de su lienzo; el codificador
 //! escala) y una única conexión multipista. Si algo falla, Twitch emite como
 //! cualquier otro destino.
 
@@ -171,7 +171,7 @@ impl Engine {
         let generation = shared.generation.load(Ordering::Acquire);
         let id = dest.id;
         let (engine, dest, config) = (self.clone(), dest.clone(), config.clone());
-        let spawned = std::thread::Builder::new().name("midulive-twitch-enhanced".into()).spawn(move || {
+        let spawned = std::thread::Builder::new().name("escenaria-twitch-enhanced".into()).spawn(move || {
             let fps = config.video.fps.max(1);
             let offered = canvases(&dest, &config, fps);
             #[cfg(test)]
@@ -337,7 +337,11 @@ impl Engine {
         let mut guard = self.inner.session.lock();
         let session = self.ensure_session(&mut guard, config)?;
         session.audio.add(&hub);
-        let headers = hub.headers.lock().clone();
+        let mut headers = hub.headers.lock().clone();
+        if plan.vod_audio {
+            // El VOD de Twitch toma la mezcla sin la música (ver `engine::music`).
+            headers.vod_audio = Some(flv::vod_audio_sequence_header());
+        }
         let broadcaster = Broadcaster::start(
             self.inner.output_workers.clone(), &[target], options, headers, keyframe_requester(&tracks),
         );
@@ -464,6 +468,8 @@ fn fallback_plan(dest: &Destination, config: &Config) -> Plan {
             divisor: 1,
         }],
         warning: None,
+        // Sin configuración de Twitch no se sabe si aceptaría la pista de VOD.
+        vod_audio: false,
     }
 }
 
@@ -476,7 +482,7 @@ pub(super) fn adapt_enhanced(session: &Session, now: Instant) {
     let samples = broadcaster.queue_samples();
     let current: u32 = e.tracks.iter().map(|t| t.encoder.bitrate_kbps()).sum();
     if let Some(total) = governor.lock().step(&samples, current, now) {
-        // VideoToolbox admite como mínimo 100 kbps por pista. Distribuye sólo
+        // El codificador admite como mínimo 100 kbps por pista. Distribuye sólo
         // el resto del presupuesto y conserva el sobrante de cada redondeo.
         let mut available = total.saturating_sub(100 * e.tracks.len() as u32);
         let mut weight: u64 = e.tracks.iter().map(|t| u64::from(t.kbps.saturating_sub(100))).sum();
@@ -641,7 +647,7 @@ pub(super) mod tests {
         }
     }
 
-    /// De punta a punta: motor real (compositor + VideoToolbox) enviando tres
+    /// De punta a punta: motor real (compositor + codificador) enviando tres
     /// calidades por una conexión multipista a un servidor RTMP local.
     #[test]
     fn multitrack_end_to_end() {
@@ -670,7 +676,7 @@ pub(super) mod tests {
                 TrackPlan { divisor: 2, ..track(640, 360, EncoderKind::H264Hardware, 800) },
                 track(1080, 1920, EncoderKind::HevcHardware, 3000),
             ],
-            warning: None,
+            warning: None, vod_audio: false,
         };
         *engine.inner.stream_started.lock() = Some(Instant::now());
         *engine.inner.enhanced.pending.lock() = Some(dest.id);
@@ -980,7 +986,7 @@ pub(super) mod tests {
                 canvas: Canvas::Main, width: 640, height: 360, kind: EncoderKind::H264Hardware,
                 profile: H264Profile::High, kbps: 800, keyint_sec: 1, divisor: 1,
             }],
-            warning: None,
+            warning: None, vod_audio: false,
         };
         *engine.inner.enhanced.plan_for_tests.lock() = Some(plan(port, "live_test?clientConfigId=nueva"));
         *engine.inner.stream_started.lock() = Some(Instant::now());

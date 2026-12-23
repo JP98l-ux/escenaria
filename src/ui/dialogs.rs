@@ -122,8 +122,8 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
                     if !is_supported_video(&path) {
                         window.push_notification(
                             Notification::warning(tr(
-                                "macOS sólo reproduce MP4, MOV y M4V. Convierte el archivo a uno de esos formatos.",
-                                "macOS only plays MP4, MOV and M4V. Convert the file to one of those formats.",
+                                "Escenaria sólo reproduce MP4, MOV y M4V. Convierte el archivo a uno de esos formatos.",
+                                "Escenaria only plays MP4, MOV and M4V. Convert the file to one of those formats.",
                             ))
                             .title(tr("Formato de vídeo no compatible", "Unsupported video format")),
                             cx,
@@ -139,19 +139,6 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
             .detach();
         }
         NewSource::Display | NewSource::Window | NewSource::Camera => {
-            if kind != NewSource::Camera && !devices::screen_permission() {
-                devices::request_screen_permission();
-                window.push_notification(
-                    Notification::warning(tr(
-                        "Activa Midulive en Ajustes del Sistema → Privacidad y seguridad → Grabación de pantalla y audio del sistema, y vuelve a abrir la app.",
-                        "Turn on Midulive in System Settings → Privacy & Security → Screen & System Audio Recording, then reopen the app.",
-                    ))
-                    .title(tr("Falta el permiso de grabación de pantalla", "Screen recording permission missing"))
-                    .autohide(false),
-                    cx,
-                );
-                return;
-            }
             if m.enumerating_devices {
                 return;
             }
@@ -171,7 +158,7 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
     }
 }
 
-/// Contenedores que AVFoundation sabe abrir.
+/// Contenedores que Media Foundation sabe abrir.
 fn is_supported_video(path: &std::path::Path) -> bool {
     let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "qt" | "3gp" | "3g2")
@@ -197,7 +184,7 @@ impl ScreenOption {
     }
 }
 
-/// Pantallas con el nombre que les da macOS. Llamar en el hilo de UI.
+/// Pantallas con el nombre que les da Windows. Llamar en el hilo de UI.
 fn screen_options(displays: &[DisplayInfo]) -> Vec<ScreenOption> {
     label_screens(displays, &devices::display_names(), devices::main_display_id())
 }
@@ -258,7 +245,7 @@ fn pick_device(m: &mut MainView, kind: NewSource, found: Devices, window: &mut W
                     title: w.title.clone(),
                     detail: format!("{} · {}×{}", w.app, w.width, w.height),
                     name: format!("{} — {}", w.app, w.title),
-                    kind: SourceKind::Window { window_id: w.id, title: w.title.clone() },
+                    kind: SourceKind::Window { window_id: w.id, title: w.title.clone(), app: w.app.clone() },
                 })
                 .collect(),
         ),
@@ -322,6 +309,52 @@ fn pick_device(m: &mut MainView, kind: NewSource, found: Devices, window: &mut W
                 .children(rows),
         )
     });
+}
+
+/// Notas del importador que caben en un aviso; el resto se resume.
+const IMPORT_NOTES_SHOWN: usize = 4;
+
+/// Añade las escenas de una colección exportada de OBS (paquetes de overlays).
+pub fn import_scenes(m: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) {
+    let canvas = (m.config.video.width, m.config.video.height);
+    let paths = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: Some(tr("Importar escenas", "Import scenes").into()),
+    });
+    cx.spawn_in(window, async move |this, cx| {
+        let Ok(Ok(Some(paths))) = paths.await else { return };
+        let Some(path) = paths.into_iter().next() else { return };
+        let result = cx
+            .background_spawn(async move { crate::obs_import::import_scenes(&path, canvas, &crate::obs_import::System) })
+            .await;
+        this.update_in(cx, |m, window, cx| match result {
+            Ok(import) => {
+                let count = import.scenes.len();
+                m.add_imported_scenes(import.scenes, cx);
+                window.push_notification(import_notice(count, &import.notes), cx);
+            }
+            Err(error) => window.push_notification(
+                Notification::error(format!("{error:#}")).title(tr("No se pudieron importar las escenas", "Couldn't import the scenes")),
+                cx,
+            ),
+        })
+        .ok();
+    })
+    .detach();
+}
+
+fn import_notice(count: usize, notes: &[String]) -> Notification {
+    let title = trf!("{} escenas importadas", "{} scenes imported", count);
+    if notes.is_empty() {
+        return Notification::info(title);
+    }
+    let mut text = notes.iter().take(IMPORT_NOTES_SHOWN).cloned().collect::<Vec<_>>().join("\n");
+    if notes.len() > IMPORT_NOTES_SHOWN {
+        text.push_str(&trf!("\n…y {} avisos más", "\n…and {} more notes", notes.len() - IMPORT_NOTES_SHOWN));
+    }
+    Notification::warning(text).title(title)
 }
 
 pub fn rename_scene(m: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) {
@@ -1212,10 +1245,9 @@ impl SourceEditor {
         ]
     }
 
-    fn effect_rows(&self, kind: &SourceKind, fx: &Effects, cx: &Context<Self>) -> Vec<Div> {
+    fn effect_rows(&self, fx: &Effects, cx: &Context<Self>) -> Vec<Div> {
         let Some(fields) = &self.effects else { return Vec::new() };
         let app: &App = cx;
-        let muted = app.theme().muted_foreground;
         let editor = cx.entity().downgrade();
         let current = fx.mask;
         let shape = Button::new("fx-mask")
@@ -1234,7 +1266,7 @@ impl SourceEditor {
                 }
                 menu
             });
-        let mut rows = vec![
+        vec![
             row(
                 tr("Forma", "Shape"),
                 h_flex().gap_2().child(shape).when(fx.mask == Mask::Rounded, |el| {
@@ -1260,47 +1292,7 @@ impl SourceEditor {
                 )),
                 app,
             ),
-        ];
-        if kind.supports_background_removal() {
-            rows.push(row(
-                tr("Fondo", "Background"),
-                v_flex()
-                    .gap_1()
-                    .child(
-                        h_flex()
-                            .gap_4()
-                            .child(
-                                Switch::new("fx-remove-bg")
-                                    .small()
-                                    .label(tr("Quitar el fondo (sin croma)", "Remove background (no chroma key)"))
-                                    .checked(fx.remove_background)
-                                    .on_change(cx.listener(|this, on: &bool, _, cx| {
-                                        let on = *on;
-                                        this.update_effects(|fx| fx.remove_background = on, cx);
-                                    })),
-                            )
-                            .child(
-                                Switch::new("fx-fast-cutout")
-                                    .small()
-                                    .label(tr("Recorte rápido", "Fast cutout"))
-                                    .checked(fx.fast_cutout)
-                                    .disabled(!fx.remove_background)
-                                    .on_change(cx.listener(|this, on: &bool, _, cx| {
-                                        let on = *on;
-                                        this.update_effects(|fx| fx.fast_cutout = on, cx);
-                                    })),
-                            ),
-                    )
-                    .child(div().text_xs().text_color(muted).child(
-                        tr(
-                            "Vision recorta a la persona en el Neural Engine. El recorte rápido gasta la mitad de CPU con bordes algo peores.",
-                            "Vision cuts out the person on the Neural Engine. Fast cutout uses half the CPU, with slightly rougher edges.",
-                        ),
-                    )),
-                app,
-            ));
-        }
-        rows
+        ]
     }
 
     /// Cambia el bucle o el silencio de un vídeo (no reinicia la reproducción).
@@ -1819,7 +1811,7 @@ impl Render for SourceEditor {
             Some(SourceKind::TwitchAlerts(style)) => self.alert_rows(style, cx),
             _ => Vec::new(),
         };
-        let effect_rows = current.as_ref().map(|s| self.effect_rows(&s.kind, &s.effects, cx)).unwrap_or_default();
+        let effect_rows = current.as_ref().map(|s| self.effect_rows(&s.effects, cx)).unwrap_or_default();
         let device_row = match kind {
             Some(SourceKind::Camera { device_id }) => Some(self.camera_row(device_id, cx)),
             Some(SourceKind::Display { display_id, show_cursor, uuid }) => {
@@ -1896,8 +1888,8 @@ impl Render for SourceEditor {
                                 .text_xs()
                                 .text_color(muted)
                                 .child(tr(
-                                    "En el preview: arrastra los tiradores laterales, o ⌥ + esquina.",
-                                    "In the preview: drag the side handles, or ⌥ + corner.",
+                                    "En el preview: arrastra los tiradores laterales, o Alt + esquina.",
+                                    "In the preview: drag the side handles, or Alt + corner.",
                                 )),
                         ),
                     app,
@@ -1981,7 +1973,7 @@ mod tests {
     }
 
     #[test]
-    fn screens_take_macos_names_and_number_duplicates() {
+    fn screens_take_system_names_and_number_duplicates() {
         let displays = [display(34, 1024, 600), display(4, 1920, 1080), display(5, 1920, 1080), display(9, 800, 600)];
         let names = HashMap::from([(34, "Elgato Prompter".to_string()), (4, "DELL P2419H".into()), (5, "DELL P2419H".into())]);
         let screens = label_screens(&displays, &names, 4);

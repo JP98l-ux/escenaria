@@ -2,10 +2,10 @@
 
 use super::sys::PixelBuffer;
 use crate::config::{BrowserSource, SourceKind};
-use parking_lot::{Condvar, Mutex};
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Pantalla que se captura.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -35,11 +35,46 @@ impl DisplayRef {
     }
 }
 
+/// Ventana que se captura: su id y cómo reconocerla si el id ya es de otra.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct WindowRef {
+    pub id: u32,
+    pub app: String,
+    pub title: String,
+}
+
+impl WindowRef {
+    /// El id de la ventana elegida ahora mismo, o `None` si no está: ante la
+    /// duda no se captura nada, antes que enseñar otra ventana.
+    ///
+    /// `identity` da `(app, título)` de un id abierto y `open`, todas las
+    /// ventanas `(id, app, título)`. Con la misma app, el id vale aunque haya
+    /// cambiado el título (pestañas, documentos). Sin app (fuentes antiguas) o
+    /// con otro id, tiene que coincidir también el título, y en una sola ventana.
+    pub fn resolve(
+        &self,
+        identity: impl Fn(u32) -> Option<(String, String)>,
+        open: impl FnOnce() -> Vec<(u32, String, String)>,
+    ) -> Option<u32> {
+        let same_app = |app: &str| self.app.is_empty() || app.eq_ignore_ascii_case(&self.app);
+        let same_title = |title: &str| !self.title.trim().is_empty() && title == self.title;
+        if let Some((app, title)) = identity(self.id)
+            && same_app(&app)
+            && (!self.app.is_empty() || same_title(&title))
+        {
+            return Some(self.id);
+        }
+        let mut matches = open().into_iter().filter(|(_, app, title)| same_app(app) && same_title(title));
+        let found = matches.next()?;
+        matches.next().is_none().then_some(found.0)
+    }
+}
+
 /// Identifica una sesión de captura; varias fuentes pueden compartir la misma.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum CaptureKey {
     Display { display: DisplayRef, cursor: bool },
-    Window(u32),
+    Window(WindowRef),
     Camera(String),
     /// Archivo de vídeo (las fuentes con la misma ruta comparten reproducción).
     Video(String),
@@ -53,7 +88,9 @@ impl CaptureKey {
             SourceKind::Display { display_id, show_cursor, uuid } => {
                 Some(CaptureKey::Display { display: DisplayRef::of(*display_id, uuid.as_deref()), cursor: *show_cursor })
             }
-            SourceKind::Window { window_id, .. } => Some(CaptureKey::Window(*window_id)),
+            SourceKind::Window { window_id, title, app } => {
+                Some(CaptureKey::Window(WindowRef { id: *window_id, app: app.clone(), title: title.clone() }))
+            }
             SourceKind::Camera { device_id } => Some(CaptureKey::Camera(device_id.clone())),
             SourceKind::Video { path, .. } => Some(CaptureKey::Video(path.clone())),
             SourceKind::Browser(browser) => Some(CaptureKey::Browser(browser.clone())),
@@ -72,15 +109,13 @@ pub struct FrameSlot {
     frame: Mutex<Option<PixelBuffer>>,
     scheduled: Mutex<VecDeque<(Instant, PixelBuffer)>>,
     generation: AtomicU64,
-    fresh: Condvar,
 }
 
 impl FrameSlot {
     pub fn publish(&self, frame: PixelBuffer) {
         let previous = self.frame.lock().replace(frame);
         self.generation.fetch_add(1, Ordering::Release);
-        self.fresh.notify_all();
-        // Soltar un frame devuelve su IOSurface (una llamada al kernel): fuera del cerrojo.
+        // Soltar un frame devuelve su textura: fuera del cerrojo.
         drop(previous);
     }
 
@@ -127,47 +162,12 @@ impl FrameSlot {
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
-
-    /// Espera (como mucho `timeout`) a un frame posterior a la generación `after`.
-    /// Devuelve el frame y su generación.
-    pub fn wait_newer(&self, after: u64, timeout: Duration) -> Option<(PixelBuffer, u64)> {
-        let mut frame = self.frame.lock();
-        if self.generation() == after {
-            self.fresh.wait_for(&mut frame, timeout);
-        }
-        let generation = self.generation();
-        if generation == after {
-            return None;
-        }
-        frame.clone().map(|f| (f, generation))
-    }
-}
-
-/// Frame con la máscara de la persona calculada sobre él (quitar el fondo).
-#[derive(Default)]
-pub struct MaskedSlot {
-    pair: Mutex<Option<(PixelBuffer, PixelBuffer)>>,
-    generation: AtomicU64,
-}
-
-impl MaskedSlot {
-    pub fn publish(&self, frame: PixelBuffer, mask: PixelBuffer) {
-        *self.pair.lock() = Some((frame, mask));
-        self.generation.fetch_add(1, Ordering::Release);
-    }
-
-    pub fn get(&self) -> Option<(PixelBuffer, PixelBuffer)> {
-        self.pair.lock().clone()
-    }
-
-    pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn displays_are_found_again_by_uuid_after_their_id_changes() {
@@ -186,10 +186,29 @@ mod tests {
     }
 
     #[test]
+    fn a_reused_window_id_never_captures_another_app() {
+        let window = |app: &str, title: &str| WindowRef { id: 7, app: app.into(), title: title.into() };
+        let open = || {
+            [(7, "Bank", "Cuentas"), (9, "Game", "Mi juego"), (10, "Code", "main.rs"), (11, "Code", "main.rs")]
+                .map(|(id, app, title)| (id, app.to_string(), title.to_string()))
+                .to_vec()
+        };
+        let identity = |id| open().into_iter().find(|w| w.0 == id).map(|(_, app, title)| (app, title));
+        let find = |window: WindowRef| window.resolve(identity, open);
+        assert_eq!(find(window("bank", "Otro título")), Some(7), "misma app: el título puede cambiar");
+        assert_eq!(find(window("Game", "Mi juego")), Some(9), "se vuelve a encontrar por app y título");
+        assert_eq!(find(window("Game", "Otra cosa")), None, "el 7 ya es de otra app");
+        assert_eq!(find(window("Code", "main.rs")), None, "dos iguales: no se adivina");
+        // Fuentes guardadas sin app: sólo vale el título exacto.
+        assert_eq!(find(window("", "Cuentas")), Some(7));
+        assert_eq!(find(window("", "Otra cosa")), None);
+        assert_eq!(find(window("", "")), None);
+    }
+
+    #[test]
     fn presentation_uses_the_frame_due_at_the_shared_tick() {
         use crate::engine::sys::{BufferPool, ColorMatrix};
-        use objc2_core_video::kCVPixelFormatType_32BGRA;
-        let pool = BufferPool::new(16, 16, kCVPixelFormatType_32BGRA, ColorMatrix::Bt709).unwrap();
+        let pool = BufferPool::new(16, 16, platform::cv::format::BGRA, ColorMatrix::Bt709).unwrap();
         let slot = FrameSlot::default();
         let start = Instant::now() + Duration::from_secs(1);
         let frames = std::array::from_fn::<_, 3, _>(|_| pool.next().unwrap());
@@ -203,11 +222,5 @@ mod tests {
         slot.present_through(start + Duration::from_millis(40));
         assert_eq!(slot.get().unwrap(), frames[2]);
         assert_eq!(slot.generation(), 2);
-    }
-
-    #[test]
-    fn wait_newer_times_out_without_frames() {
-        let slot = FrameSlot::default();
-        assert!(slot.wait_newer(0, Duration::from_millis(5)).is_none());
     }
 }

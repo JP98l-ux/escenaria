@@ -1,7 +1,7 @@
 //! Deshacer y rehacer, copiar y pegar, y columnas redimensionables del panel inferior.
 
 use super::{frame, open, test_config};
-use crate::config::{MouseAction, MouseBinding, SourceKind};
+use crate::config::{BindingAction, MacroKey, MacroKeyBinding, MouseBinding, SourceKind};
 use crate::ui::main_view::Shell;
 use gpui_kit::{AppContext as _, Bounds, TestAppContext, WindowBounds, WindowOptions, px, size};
 
@@ -146,7 +146,7 @@ fn mouse_buttons_are_learned_and_run_their_action(cx: &mut TestAppContext) {
         m.learn_mouse_button(true, cx);
         m.mouse_button_pressed(4, cx);
         assert!(!m.mouse_learning, "se asigna el primer botón que se pulsa");
-        assert_eq!(m.config.mouse_buttons, vec![MouseBinding { button: 4, action: MouseAction::NextScene }]);
+        assert_eq!(m.config.mouse_buttons, vec![MouseBinding { button: 4, action: BindingAction::NextScene }]);
         assert_eq!(m.config.active_scene, first, "asignarlo no lo ejecuta");
 
         m.mouse_button_pressed(4, cx);
@@ -158,19 +158,19 @@ fn mouse_buttons_are_learned_and_run_their_action(cx: &mut TestAppContext) {
         m.mouse_button_pressed(4, cx);
         assert_eq!(m.config.active_scene, first, "de la última vuelve a la primera");
 
-        m.set_mouse_action(4, MouseAction::PreviousScene, cx);
+        m.set_mouse_action(4, BindingAction::PreviousScene, cx);
         m.mouse_button_pressed(4, cx);
         assert_eq!(m.config.active_scene, third, "de la primera va a la última");
 
-        m.set_mouse_action(4, MouseAction::LastScene, cx);
-        m.run_mouse_action(MouseAction::Scene(second), cx);
+        m.set_mouse_action(4, BindingAction::LastScene, cx);
+        m.run_mouse_action(BindingAction::Scene(second), cx);
         m.mouse_button_pressed(4, cx);
         assert_eq!(m.config.active_scene, third, "vuelve a la de antes");
         m.mouse_button_pressed(4, cx);
         assert_eq!(m.config.active_scene, second, "y otra vez alterna");
 
         let muted = m.config.audio.mic_muted;
-        m.set_mouse_action(4, MouseAction::ToggleMic, cx);
+        m.set_mouse_action(4, BindingAction::ToggleMic, cx);
         m.mouse_button_pressed(4, cx);
         assert_eq!(m.config.audio.mic_muted, !muted);
 
@@ -182,6 +182,53 @@ fn mouse_buttons_are_learned_and_run_their_action(cx: &mut TestAppContext) {
 
         m.remove_mouse_button(4, cx);
         assert!(m.config.mouse_buttons.is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn macro_keyboard_is_chosen_learns_keys_and_runs_their_action(cx: &mut TestAppContext) {
+    use crate::ui::main_view::MacroLearning;
+    use ::platform::keyboard::{KeyCode, KeyboardEvent};
+
+    let (handle, main) = open(cx);
+    let numpad_1 = KeyCode { scan_code: 0x4F, extended: false };
+    let key = MacroKey::from(numpad_1);
+    let send = |cx: &mut TestAppContext, event: KeyboardEvent| {
+        cx.update_window(handle, |_, window, cx| main.update(cx, |m, cx| m.macro_keyboard_event(event, window, cx)))
+            .unwrap();
+    };
+
+    main.update(cx, |m, cx| m.choose_macro_keyboard(true, cx));
+    send(cx, KeyboardEvent::Selected { device: "pad".into() });
+    main.read_with(cx, |m, _| {
+        assert_eq!(m.config.macro_keyboard.device.as_deref(), Some("pad"));
+        assert_eq!(m.macro_learning, MacroLearning::Off);
+    });
+
+    // Sin asignar, una tecla no hace nada.
+    let muted = main.read_with(cx, |m, _| m.config.audio.mic_muted);
+    send(cx, KeyboardEvent::Pressed(numpad_1));
+    main.read_with(cx, |m, _| assert!(m.config.macro_keyboard.keys.is_empty()));
+
+    main.update(cx, |m, cx| m.learn_macro_key(true, cx));
+    send(cx, KeyboardEvent::Pressed(numpad_1));
+    main.update(cx, |m, cx| {
+        assert_eq!(m.macro_learning, MacroLearning::Off, "se asigna la primera tecla que se pulsa");
+        assert_eq!(m.config.macro_keyboard.keys, vec![MacroKeyBinding { key, action: BindingAction::NextScene }]);
+        m.set_macro_action(key, BindingAction::ToggleMic, cx);
+    });
+    send(cx, KeyboardEvent::Pressed(numpad_1));
+    main.read_with(cx, |m, _| assert_eq!(m.config.audio.mic_muted, !muted));
+
+    main.update(cx, |m, cx| m.set_macro_action(key, BindingAction::ToggleRecord, cx));
+    send(cx, KeyboardEvent::Pressed(numpad_1));
+    main.read_with(cx, |m, _| assert!(m.engine.is_recording(), "la tecla inicia la grabación"));
+    send(cx, KeyboardEvent::Pressed(numpad_1));
+    main.read_with(cx, |m, _| assert!(!m.engine.is_recording(), "y otra vez la detiene"));
+
+    main.update(cx, |m, cx| {
+        m.remove_macro_key(key, cx);
+        assert!(m.config.macro_keyboard.keys.is_empty());
     });
 }
 
