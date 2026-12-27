@@ -352,6 +352,9 @@ pub fn run() {
                         traffic_light_position: Some(point(px(9.), px(9. + (main_view::TOP_HEIGHT - 34.) / 2.))),
                         ..TitleBar::title_bar_options()
                     }),
+                    // GPUI baja a 30 fps las ventanas sin foco, y al emitir el foco lo tiene el juego:
+                    // el preview se vería a la mitad de fps justo cuando más se mira.
+                    inactive_frame_interval: None,
                     ..TitleBar::window_options()
                 },
                 cx,
