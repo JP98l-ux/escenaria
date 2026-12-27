@@ -69,7 +69,7 @@ Turn it on in **Settings → Video** (1080×1920, 720×1280 or 4:5). It has its 
 
 ## Recording
 
-`Ctrl+Shift+R` records to MP4 or FLV, reusing the stream's encoded video (no second encode). The MP4 is finalized every few minutes, so a crash or power cut keeps everything up to that point. Recording stops cleanly if less than 2 GB of disk space is left.
+`Ctrl+Shift+R` records to MP4 or FLV. By default the recording has its own hardware encode, with higher quality than the stream; choose **Same as stream** in the recording settings to reuse the stream's video with no second encode. The MP4 is finalized every few minutes, so a crash or power cut keeps everything up to that point. Recording stops cleanly if less than 2 GB of disk space is left.
 
 ## Staying live
 
