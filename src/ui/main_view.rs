@@ -147,7 +147,7 @@ pub struct MainView {
     pub mics: Vec<DeviceInfo>,
     pub default_mic: Option<DeviceInfo>,
     drag: Option<Drag>,
-    dirty: bool,
+    pub(super) dirty: bool,
     /// Hay un guardado en segundo plano en curso: el siguiente espera a que
     /// acabe, para que uno antiguo nunca quede escrito encima de otro más nuevo.
     saving: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -173,6 +173,8 @@ pub struct MainView {
     pub twitch: Entity<Twitch>,
     /// Sesión de YouTube: inicio de sesión y chat.
     pub youtube: Entity<YouTube>,
+    /// Versiones nuevas de la app.
+    pub updates: Entity<super::update::Updates>,
     /// Mensaje del chat que se muestra ahora en el directo.
     pub chat_highlight: Option<crate::config::ChatHighlight>,
     /// Lienzo que se edita en el preview (ver `editing_canvas`).
@@ -275,7 +277,8 @@ impl MainView {
         let weak = cx.weak_entity();
         let chat = cx.new(|cx| Chat::new(weak.clone(), engine.clone(), &config.ui, cx));
         let twitch = cx.new(|_| Twitch::new(weak.clone(), chat.clone()));
-        let youtube = cx.new(|_| YouTube::new(weak, chat.clone()));
+        let youtube = cx.new(|_| YouTube::new(weak.clone(), chat.clone()));
+        let updates = cx.new(|_| super::update::Updates::new(weak));
         let ticker = cx.new(|_| Ticker);
         let preview_signal = cx.new(|_| Ticker);
         let live_signal = cx.new(|_| Ticker);
@@ -304,6 +307,7 @@ impl MainView {
             chat,
             twitch,
             youtube,
+            updates,
             chat_highlight: None,
             editing: Canvas::Main,
             viewers: Viewers::default(),
@@ -1572,6 +1576,11 @@ impl Shell {
         let handle = window.window_handle();
         twitch.update(cx, |t, cx| t.start(twitch_account, handle, cx));
         youtube.update(cx, |y, cx| y.start(youtube_account, handle, cx));
+        // Los tests no usan la red.
+        if !cfg!(test) {
+            let updates = main.read(cx).updates.clone();
+            updates.update(cx, |u, cx| u.start(handle, cx));
+        }
         let chat_panel = cx.new(|cx| LivePanel::new(main.clone(), chat, twitch, youtube, window, cx));
         let show_chat = chat_panel_visible(&main, cx);
         let _subs = vec![
@@ -1970,13 +1979,18 @@ fn clamp_dock_height(saved: f32, window_height: f32) -> f32 {
 
 struct TopBar {
     main: Entity<MainView>,
-    _subs: [Subscription; 2],
+    _subs: [Subscription; 3],
 }
 
 impl TopBar {
     fn new(main: Entity<MainView>, cx: &mut Context<Self>) -> Self {
         let live = main.read(cx).live_signal.clone();
-        let _subs = [cx.observe(&main, |_, _, cx| cx.notify()), cx.observe(&live, |_, _, cx| cx.notify())];
+        let updates = main.read(cx).updates.clone();
+        let _subs = [
+            cx.observe(&main, |_, _, cx| cx.notify()),
+            cx.observe(&live, |_, _, cx| cx.notify()),
+            cx.observe(&updates, |_, _, cx| cx.notify()),
+        ];
         Self { main, _subs }
     }
 }
@@ -2024,6 +2038,7 @@ impl Render for TopBar {
                 h_flex()
                     .gap_2()
                     .pr_3()
+                    .children(super::update::top_bar_button(&m.updates, cx).map(own_clicks))
                     .when(stats.streaming, |el| {
                         el.child(badge(trf!("EN VIVO  {}", "LIVE  {}", format_clock(stats.stream_secs)), palette::live()))
                     })

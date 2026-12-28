@@ -41,7 +41,7 @@ Requires Windows 10 or later (x64).
 2. Extract it anywhere (don't run it from inside the zip) and open `escenaria.exe`. Keep `WebView2Loader.dll` next to it: web page sources need it.
 3. Add your stream keys in **Settings → Stream** (`Ctrl+,`) and hold **Start Streaming**.
 
-The app is not code-signed, so SmartScreen may warn you the first time: **More info → Run anyway**, only if you downloaded it from this repository. To update, replace the folder; your settings are kept elsewhere.
+The app is not code-signed, so SmartScreen may warn you the first time: **More info → Run anyway**, only if you downloaded it from this repository. Escenaria tells you when there is a new version and what it brings; it only updates if you accept. Versions before 0.4.0 are updated by replacing the folder. Your settings are kept elsewhere.
 
 **En español:** [guía de instalación paso a paso](docs/INSTALAR.md) y [tu propio relay gratis en Oracle Cloud](docs/RELAY-ORACLE.md).
 

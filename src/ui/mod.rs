@@ -14,6 +14,7 @@ mod settings;
 mod chat;
 mod live_panel;
 mod twitch;
+mod update;
 mod youtube;
 #[cfg(test)]
 mod mouse_tests;

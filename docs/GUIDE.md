@@ -79,6 +79,10 @@ Turn it on in **Settings → Video** (1080×1920, 720×1280 or 4:5). It has its 
 - **Controls → Resync audio and video** flushes the send queues and restarts from a keyframe.
 - The status bar shows GPU usage and whether compositing and encoding really run on the GPU and hardware. Click it for details and one-click fixes.
 
+## Updates
+
+On startup Escenaria asks GitHub for the latest release. If there is a newer one, a window shows what's new and you choose: update and restart, later, or skip that version. Nothing is installed without your permission, nor while you're streaming or recording. Every update is signed, and the app rejects any download whose signature doesn't match. Turn the check off, or run it yourself, in **Settings → General**.
+
 ## Importing from OBS
 
 With Escenaria closed, in a terminal opened in its folder:

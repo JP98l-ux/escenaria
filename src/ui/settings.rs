@@ -64,9 +64,11 @@ pub fn open_tab(m: &mut MainView, tab: usize, window: &mut Window, cx: &mut Cont
     let twitch = m.twitch.clone();
     let youtube = m.youtube.clone();
     let live = m.live_signal.clone();
+    let updates = m.updates.clone();
     let view = cx.new(|cx| {
         let mut view = SettingsView::new(main, twitch, youtube, live, &config, window, cx);
         view.tab = tab.min(TAB_COUNT - 1);
+        view._subs.push(cx.observe(&updates, |_, _, cx| cx.notify()));
         view
     });
     // La capa del diálogo se reconstruye con cada frame de la ventana (el preview
@@ -1212,7 +1214,22 @@ impl SettingsView {
                             .py_1p5()
                             .child(div().w(px(210.)).flex_none().text_sm().child(tr("Idioma", "Language")))
                             .child(choice("language", main, languages, language, false, |m, l, cx| m.set_language(l, cx))),
-                    ),
+                    )
+                    .child(field(
+                        tr("Buscar actualizaciones al abrir", "Check for updates on startup"),
+                        Some(tr("Avisa si hay una versión nueva. Nunca se instala sola.", "Tells you about new versions. Never installs on its own.")),
+                        h_flex()
+                            .gap_4()
+                            .child(Switch::new("update-check").checked(!m.config.ui.skip_update_check).on_change(on(
+                                main,
+                                |m, on: &bool, _, cx| {
+                                    m.config.ui.skip_update_check = !*on;
+                                    m.settings_changed(cx);
+                                },
+                            )))
+                            .child(super::update::settings_row(&m.updates, cx)),
+                        cx,
+                    )),
             )
             .child(div().pb_1().text_sm().font_semibold().child(tr("Botones del ratón", "Mouse buttons")))
             .child(

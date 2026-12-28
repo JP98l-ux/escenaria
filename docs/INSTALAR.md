@@ -33,7 +33,11 @@ El resto está en la [guía](GUIDE.md) (en inglés). Para emitir a varias plataf
 
 ## Actualizar
 
-Cierra Escenaria, extrae el zip nuevo y sustituye la carpeta anterior. Los ajustes no están en esa carpeta y se conservan.
+Al abrirse, Escenaria mira si hay una versión nueva. Si la hay, una ventana te cuenta qué trae y tú decides: **Actualizar y reiniciar**, **Más tarde** u **Omitir esta versión**. No se instala nada sin tu permiso, ni durante una emisión o grabación, y tus ajustes se conservan.
+
+Para buscarla cuando quieras, o para que no lo haga al abrirse: **Ajustes → General**.
+
+**A mano** (o si tienes una versión anterior a la 0.4.0): cierra Escenaria, extrae el zip nuevo y sustituye la carpeta anterior. Los ajustes no están en esa carpeta.
 
 ## Desinstalar
 

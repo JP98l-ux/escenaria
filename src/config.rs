@@ -1834,6 +1834,10 @@ pub struct UiSettings {
     pub hidden_canvases: Vec<Canvas>,
     /// Idioma de la interfaz.
     pub language: crate::i18n::Language,
+    /// No buscar versiones nuevas al abrir la app.
+    pub skip_update_check: bool,
+    /// Versión que el usuario pidió omitir: no se vuelve a avisar de ella.
+    pub skipped_update: String,
 }
 
 impl Default for Config {

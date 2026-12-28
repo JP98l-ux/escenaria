@@ -1,3 +1,5 @@
 target
 dist
 .env.local
+# Clave de firma de las actualizaciones: nunca en el repositorio.
+*.pk8

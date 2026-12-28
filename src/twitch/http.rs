@@ -46,6 +46,28 @@ pub fn download(url: &str) -> Result<Vec<u8>> {
     Ok(resp.body)
 }
 
+/// Condiciones de una descarga grande.
+pub struct Limits<'a> {
+    /// Tamaño máximo de la respuesta.
+    pub max: usize,
+    /// Servidores admitidos, también tras una redirección.
+    pub allowed_host: fn(&str) -> bool,
+    /// Recibe el porcentaje descargado; con `false` se cancela.
+    pub progress: &'a dyn Fn(u32) -> bool,
+}
+
+/// Lo de cualquier petición a una API.
+const API_LIMITS: Limits<'static> = Limits { max: MAX_RESPONSE, allowed_host: |_| true, progress: &|_| true };
+
+/// Descarga un archivo más grande que las respuestas de una API.
+pub fn download_large(url: &str, limits: &Limits) -> Result<Vec<u8>> {
+    let resp = send("GET", url, &[], Body::None, limits)?;
+    if !resp.ok() {
+        bail!("{}", trf!("Descarga fallida ({}): {url}", "Download failed ({}): {url}", resp.status));
+    }
+    Ok(resp.body)
+}
+
 /// Abre una conexión TLS con timeouts de lectura y escritura.
 pub fn tls_connect(
     host: &str,
@@ -121,6 +143,10 @@ pub enum Body<'a> {
 }
 
 pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Body) -> Result<Response> {
+    send(method, url, headers, body, &API_LIMITS)
+}
+
+fn send(method: &str, url: &str, headers: &[(&str, &str)], body: Body, limits: &Limits) -> Result<Response> {
     let (content_type, payload) = match body {
         Body::None => (None, Vec::new()),
         Body::Form(text) => (Some("application/x-www-form-urlencoded"), text.into_bytes()),
@@ -130,6 +156,9 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Body) ->
     let mut current_url = url.to_string();
     for _ in 0..=5 {
         let (host, port, path) = split_url(&current_url)?;
+        if !(limits.allowed_host)(host) {
+            bail!("{}", trf!("Servidor no admitido: {host}", "Server not allowed: {host}"));
+        }
         let same_host = host.eq_ignore_ascii_case(&origin_host);
         let mut head = format!(
             "{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Escenaria/{}\r\nAccept: application/json\r\nConnection: close\r\n",
@@ -162,7 +191,7 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Body) ->
         let (resp, location) = loop {
             if parsed_head.is_none() {
                 if let Some(h) = parse_head(&buf)? {
-                    if h.content_length.is_some_and(|len| len > MAX_RESPONSE) {
+                    if h.content_length.is_some_and(|len| len > limits.max) {
                         bail!("{}", tr("Respuesta demasiado grande", "Response too large"));
                     }
                     parsed_head = Some(h);
@@ -175,12 +204,19 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Body) ->
             {
                 break (response, h.location.clone());
             }
-            if buf.len() > MAX_RESPONSE + 64 * 1024 {
+            if buf.len() > limits.max + 64 * 1024 {
                 bail!("{}", tr("Respuesta demasiado grande", "Response too large"));
             }
             match stream.read(&mut chunk) {
                 Ok(0) => break (parse_response_eof(&buf)?, parsed_head.and_then(|h| h.location)),
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(Head { status: 200, body_start, content_length: Some(len), .. }) = &parsed_head
+                        && !(limits.progress)(percent(buf.len() - body_start, *len))
+                    {
+                        bail!("{}", tr("Descarga cancelada", "Download cancelled"));
+                    }
+                }
                 // Muchos servidores cierran sin close_notify: es el fin del cuerpo.
                 Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                     break (parse_response_eof(&buf)?, parsed_head.and_then(|h| h.location));
@@ -202,6 +238,10 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Body) ->
         return Ok(resp);
     }
     bail!("{}", tr("Demasiadas redirecciones HTTP", "Too many HTTP redirects"))
+}
+
+fn percent(done: usize, total: usize) -> u32 {
+    (done * 100 / total.max(1)).min(100) as u32
 }
 
 struct Head {

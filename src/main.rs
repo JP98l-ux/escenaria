@@ -19,6 +19,7 @@ mod obs_import;
 mod relay;
 mod selftest;
 mod twitch;
+mod update;
 mod youtube;
 mod ui;
 
@@ -27,6 +28,9 @@ fn main() {
     let import_obs = args.iter().any(|a| a == "--import-obs");
     let selftest = args.iter().any(|a| a == "--selftest");
     logging::init();
+    if args.iter().any(|a| a == update::AFTER_UPDATE) {
+        update::finish();
+    }
     if import_obs || selftest {
         platform::process::attach_parent_console();
     }
