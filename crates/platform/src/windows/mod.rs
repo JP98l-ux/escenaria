@@ -7,6 +7,7 @@ pub mod ci;
 mod com;
 pub mod d3d11;
 pub mod dpapi;
+pub mod hotkey;
 pub mod draw;
 pub mod cv;
 pub mod input;

@@ -701,9 +701,64 @@ struct CleanMix {
     limiter: Limiter,
 }
 
+/// Nivel de un programa que se capta por separado.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AppLevel<'a> {
+    pub exe: &'a str,
+    pub volume: f32,
+    pub muted: bool,
+}
+
+/// Una entrada por programa cuando no se capta todo el audio del sistema (ver
+/// `system_plan`). `system_audio` las llena; aquí se mezclan.
+#[derive(Default)]
+pub struct AppInputs(Mutex<Vec<(String, Arc<AudioInput>)>>);
+
+impl AppInputs {
+    /// Deja exactamente las entradas de `levels`, en su orden. Las que siguen
+    /// conservan su audio: cambiar un volumen no corta nada.
+    pub fn set(&self, levels: &[AppLevel<'_>]) {
+        let mut inputs = self.0.lock();
+        if !inputs.iter().map(|(exe, _)| exe.as_str()).eq(levels.iter().map(|l| l.exe)) {
+            let mut old = std::mem::take(&mut *inputs);
+            *inputs = levels
+                .iter()
+                .map(|level| match old.iter().position(|(exe, _)| exe == level.exe) {
+                    Some(ix) => old.swap_remove(ix),
+                    None => (level.exe.to_string(), Arc::default()),
+                })
+                .collect();
+        }
+        for ((_, input), level) in inputs.iter().zip(levels) {
+            input.set_volume(level.volume);
+            input.set_muted(level.muted);
+        }
+    }
+
+    pub fn get(&self, exe: &str) -> Option<Arc<AudioInput>> {
+        self.0.lock().iter().find(|(name, _)| name == exe).map(|(_, input)| input.clone())
+    }
+
+    /// Pico de cada programa desde la última lectura y si llega su audio, en
+    /// el orden de `set`.
+    pub fn for_each_level(&self, mut f: impl FnMut(usize, (f32, f32), bool)) {
+        for (ix, (_, input)) in self.0.lock().iter().enumerate() {
+            f(ix, input.take_peak(), input.is_live());
+        }
+    }
+
+    fn mix_into(&self, mix: &mut [f32], block_time: Instant) {
+        for (_, input) in self.0.lock().iter() {
+            input.mix_into(mix, block_time);
+        }
+    }
+}
+
 pub struct Mixer {
     pub mic: Arc<AudioInput>,
     pub system: Arc<AudioInput>,
+    /// Los programas elegidos, cuando no se capta todo el sistema.
+    pub apps: Arc<AppInputs>,
     /// La música separada del audio del sistema (ver `engine::music`): suena
     /// en el directo, pero no en la mezcla limpia.
     pub music: Arc<AudioInput>,
@@ -746,6 +801,7 @@ impl Mixer {
         let mixer = Arc::new(Self {
             mic: Arc::new(AudioInput::microphone()),
             system: Arc::new(AudioInput::default()),
+            apps: Arc::default(),
             music: Arc::new(AudioInput::default()),
             media: Mutex::new(Vec::new()),
             encodings: Mutex::default(),
@@ -796,6 +852,7 @@ impl Mixer {
         mix.fill(0.0);
         self.mic.mix_into(mix, block_time);
         self.system.mix_into(mix, block_time);
+        self.apps.mix_into(mix, block_time);
         self.media.lock().retain(|input| {
             let Some(input) = input.upgrade() else { return false };
             input.mix_into(mix, block_time);
@@ -1179,6 +1236,7 @@ mod tests {
         Mixer {
             mic: Arc::new(AudioInput::default()),
             system: Arc::new(AudioInput::default()),
+            apps: Arc::default(),
             music: Arc::new(AudioInput::default()),
             media: Mutex::new(Vec::new()),
             encodings: Mutex::default(),
@@ -1216,6 +1274,24 @@ mod tests {
         let count = |track| packets.iter().filter(|p| !p.header && p.track == track).count();
         assert!(count(flv::CLEAN_AUDIO) > 0 && count(flv::CLEAN_AUDIO) == count(0));
         assert_eq!(packets.iter().filter(|p| p.header).count(), 1, "una sola cabecera AAC");
+    }
+
+    #[test]
+    fn chosen_apps_mix_with_their_own_volume() {
+        let mixer = idle_mixer();
+        let level = |exe, volume, muted| AppLevel { exe, volume, muted };
+        mixer.apps.set(&[level("Juego.exe", 0.5, false), level("Discord.exe", 1.0, true)]);
+        let game = mixer.apps.get("Juego.exe").unwrap();
+        for exe in ["Juego.exe", "Discord.exe"] {
+            mixer.apps.get(exe).unwrap().push_interleaved(&vec![0.5f32; BLOCK_FRAMES * 6], 2, None);
+        }
+        let mut mix = vec![0f32; BLOCK_FRAMES * CHANNELS];
+        mixer.process(&mut mix, Instant::now(), false);
+        assert!((mix[LIMITER_LOOKAHEAD * CHANNELS] - 0.25).abs() < 1e-6, "sólo el juego, a la mitad");
+        // Quitar uno conserva la entrada (y el audio) del otro.
+        mixer.apps.set(&[level("Juego.exe", 1.0, false)]);
+        assert!(Arc::ptr_eq(&game, &mixer.apps.get("Juego.exe").unwrap()));
+        assert!(mixer.apps.get("Discord.exe").is_none());
     }
 
     #[test]

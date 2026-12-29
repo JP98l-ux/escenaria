@@ -14,9 +14,11 @@ pub mod music;
 pub mod noise;
 pub mod output;
 pub mod recorder;
+pub mod replay;
 pub mod rtmp;
 pub mod sys;
 mod system_audio;
+pub mod system_plan;
 pub mod video_encoder;
 pub mod voice;
 
@@ -76,9 +78,13 @@ pub fn start_mic(device: Option<&str>, input: Arc<AudioInput>) -> Option<Arc<dyn
     Some(Arc::new(devices::AvCapture::microphone(device, input)))
 }
 
-/// Audio del sistema hacia `mixer.system` y, con la música separada
-/// (ver `music`), la música hacia `mixer.music`.
-pub fn start_system_audio(mixer: &audio::Mixer, split: &Arc<music::MusicSplit>) -> Option<Arc<dyn Any + Send + Sync>> {
-    let capture = system_audio::SystemAudio::start(mixer.system.clone(), mixer.music.clone(), split.clone());
-    Some(Arc::new(capture))
+/// Audio del sistema hacia `mixer.system` o, si sólo se captan unos programas,
+/// hacia `mixer.apps`. La música separada (ver `music`) va a `mixer.music`.
+pub fn start_system_audio(mixer: &audio::Mixer, plan: &Arc<system_plan::SystemPlan>) -> Option<Arc<dyn Any + Send + Sync>> {
+    let inputs = system_audio::Inputs {
+        system: mixer.system.clone(),
+        music: mixer.music.clone(),
+        apps: mixer.apps.clone(),
+    };
+    Some(Arc::new(system_audio::SystemAudio::start(inputs, plan.clone())))
 }

@@ -575,6 +575,73 @@ pub struct AudioSettings {
     pub music_split: bool,
     /// Ejecutable del programa de música (p. ej. `Spotify.exe`).
     pub music_app: String,
+    /// Capta sólo los programas de `system_apps` en vez de todo lo que suena.
+    pub system_apps_only: bool,
+    pub system_apps: Vec<AppAudio>,
+}
+
+/// Un programa cuyo audio se capta por separado.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppAudio {
+    /// Ejecutable, p. ej. `Discord.exe`.
+    pub exe: String,
+    /// Se aplica además del volumen del audio del sistema.
+    pub volume: f32,
+    pub muted: bool,
+}
+
+impl Default for AppAudio {
+    fn default() -> Self {
+        Self { exe: String::new(), volume: 1.0, muted: false }
+    }
+}
+
+impl AppAudio {
+    pub fn new(exe: String) -> Self {
+        Self { exe, ..Self::default() }
+    }
+
+    /// Nombre visible: el ejecutable sin su extensión.
+    pub fn name(&self) -> &str {
+        app_name(&self.exe)
+    }
+}
+
+pub fn app_name(exe: &str) -> &str {
+    exe.rsplit_once('.').map_or(exe, |(stem, _)| stem)
+}
+
+/// Programas que se pueden captar a la vez: cada uno es una captura más.
+pub const MAX_AUDIO_APPS: usize = 6;
+const APP_EXE_MAX_LEN: usize = 128;
+
+/// Nombre de archivo de un ejecutable, sin ruta (sólo se compara con los
+/// procesos abiertos, nunca se ejecuta).
+pub fn is_valid_app_exe(name: &str) -> bool {
+    let is_exe = name.len() > ".exe".len() && name.to_ascii_lowercase().ends_with(".exe");
+    is_exe && name.len() <= APP_EXE_MAX_LEN && !name.chars().any(|c| c.is_control() || r#"\/:*?"<>|"#.contains(c))
+}
+
+/// Clips: guardar los últimos segundos con una tecla (Ajustes → Grabación).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClipSettings {
+    /// Desactivados de serie: ocupan memoria mientras funcionan.
+    pub enabled: bool,
+    pub seconds: u32,
+    /// También sin emitir ni grabar: mantiene un codificador en marcha.
+    pub always: bool,
+    /// Atajo global, p. ej. `Ctrl+Shift+F9`. Vacío: ninguno.
+    pub hotkey: String,
+}
+
+pub const CLIP_SECONDS: [u32; 3] = [30, 60, 120];
+
+impl Default for ClipSettings {
+    fn default() -> Self {
+        Self { enabled: false, seconds: 60, always: false, hotkey: "Ctrl+Shift+F9".into() }
+    }
 }
 
 /// Programa de música que se separa si no se elige otro.
@@ -598,6 +665,32 @@ impl AudioSettings {
     pub fn separated_music_app(&self) -> Option<&str> {
         (crate::engine::music::SUPPORTED && self.music_split).then_some(self.music_app.as_str())
     }
+
+    /// Los programas que se captan, si no es todo el sistema.
+    pub fn captured_apps(&self) -> Option<&[AppAudio]> {
+        self.system_apps_only.then_some(self.system_apps.as_slice())
+    }
+
+    /// Añade un programa a los que se captan. `false` si ya estaba, no es
+    /// válido o no caben más.
+    pub fn add_app(&mut self, exe: &str) -> bool {
+        let known = self.system_apps.iter().any(|app| app.exe.eq_ignore_ascii_case(exe));
+        if known || !is_valid_app_exe(exe) || self.system_apps.len() >= MAX_AUDIO_APPS {
+            return false;
+        }
+        self.system_apps.push(AppAudio::new(exe.to_string()));
+        true
+    }
+
+    fn normalize_apps(&mut self) {
+        for mut app in std::mem::take(&mut self.system_apps) {
+            app.volume = if app.volume.is_finite() { app.volume.clamp(0.0, 2.0) } else { 1.0 };
+            if self.add_app(app.exe.trim()) {
+                app.exe = app.exe.trim().to_string();
+                *self.system_apps.last_mut().expect("recién añadido") = app;
+            }
+        }
+    }
 }
 
 impl Default for AudioSettings {
@@ -618,6 +711,8 @@ impl Default for AudioSettings {
             system_muted: false,
             music_split: false,
             music_app: DEFAULT_MUSIC_APP.to_string(),
+            system_apps_only: false,
+            system_apps: Vec::new(),
         }
     }
 }
@@ -1688,6 +1783,7 @@ pub struct Config {
     pub transition: TransitionSettings,
     pub output: OutputSettings,
     pub audio: AudioSettings,
+    pub clips: ClipSettings,
     pub destinations: Vec<Destination>,
     pub scenes: Vec<Scene>,
     pub active_scene: u64,
@@ -1770,6 +1866,8 @@ pub enum BindingAction {
     /// Sólo en el teclado de macros: un clic sin querer no debe cortar un directo.
     ToggleStream,
     ToggleRecord,
+    /// Guarda los últimos segundos (ver `ClipSettings`).
+    SaveClip,
     /// Sólo en el teclado de macros (Windows): envía el atajo a la app con el foco.
     SendShortcut(#[serde(with = "shortcut")] ::platform::keyboard::Shortcut),
 }
@@ -1850,6 +1948,7 @@ impl Default for Config {
             transition: TransitionSettings::default(),
             output: OutputSettings::default(),
             audio: AudioSettings::default(),
+            clips: ClipSettings::default(),
             destinations: Platform::ALL
                 .iter()
                 .filter(|p| **p != Platform::Custom)
@@ -2027,6 +2126,10 @@ impl Config {
         self.audio.music_app = self.audio.music_app.trim().to_string();
         if !is_valid_music_app(&self.audio.music_app) {
             self.audio.music_app = DEFAULT_MUSIC_APP.to_string();
+        }
+        self.audio.normalize_apps();
+        if !CLIP_SECONDS.contains(&self.clips.seconds) {
+            self.clips.seconds = ClipSettings::default().seconds;
         }
         {
             use crate::engine::noise::{GATE_DEFAULT_DB, GATE_MAX_DB, GATE_MIN_DB};
@@ -2777,6 +2880,25 @@ mod countdown_tests {
         audio.music_split = true;
         let expected = crate::engine::music::SUPPORTED.then_some(DEFAULT_MUSIC_APP);
         assert_eq!(audio.separated_music_app(), expected);
+    }
+
+    #[core::prelude::v1::test]
+    fn captured_apps_are_cleaned_and_off_by_default() {
+        let mut audio: AudioSettings = serde_json::from_str(r#"{"system_enabled":true}"#).unwrap();
+        assert_eq!(audio.captured_apps(), None, "una configuración anterior sigue captando todo");
+        audio.system_apps_only = true;
+        assert_eq!(audio.captured_apps(), Some(&[][..]));
+        audio.system_apps = [" Discord.exe ", "discord.EXE", "C:\\x.exe", ".exe", "Baldur's Gate.exe"]
+            .map(|exe| AppAudio { exe: exe.into(), volume: f32::NAN, muted: true })
+            .into();
+        audio.normalize_apps();
+        let expected = ["Discord.exe", "Baldur's Gate.exe"].map(|exe| AppAudio { exe: exe.into(), volume: 1.0, muted: true });
+        assert_eq!(audio.system_apps, expected);
+        assert_eq!(audio.system_apps[1].name(), "Baldur's Gate");
+        for i in 0..MAX_AUDIO_APPS {
+            audio.add_app(&format!("{i}.exe"));
+        }
+        assert_eq!(audio.system_apps.len(), MAX_AUDIO_APPS);
     }
 
     #[core::prelude::v1::test]

@@ -88,13 +88,14 @@ src/
     compositor.rs      Direct3D 11 → NV12 compositing (masks, borders, shadows)
     browser.rs         browser source (offscreen WebView2)
     devices.rs         screen, window, camera and microphone capture
-    system_audio.rs    system audio, with the music apart if asked
+    system_audio.rs    system audio (all of it or only some apps), with the music apart if asked
     video_encoder.rs   Media Foundation (H.264 / HEVC)
     enhanced.rs        Twitch Enhanced Broadcasting (multitrack Enhanced RTMP)
     audio.rs           mixer and AAC (Media Foundation)
     rtmp.rs, flv.rs    RTMP(S) client, FLV / AMF0
     output.rs          multistream fan-out with reconnection
     recorder.rs        MP4 / FLV recording
+    replay.rs          last seconds in memory, saved as a clip (attached to an encoder by core/clips.rs)
   twitch/              OAuth (device code), Helix API, IRC chat, chat commands
   youtube/             OAuth (PKCE, local port), Data API, chat polling
   ui/                  GPUI interface

@@ -26,6 +26,8 @@
 - **Twitch and YouTube built in**: sign in and the stream key sets itself. Both chats in one panel, stream title and category without leaving the app, Twitch Enhanced Broadcasting.
 - **Sources**: screen, window, camera, mic, images, video, text, countdowns, web pages and on-screen chat.
 - **Recording** to MP4 with its own quality, separate from the stream, or reusing the stream's video with no second encode. The file stays playable even if your PC loses power.
+- **Clips**: save the last 30, 60 or 120 seconds with a key, even from inside a game. Optional, and it reuses the video already encoded.
+- **Per-app audio**: capture only the apps you choose, each with its own volume, instead of everything your PC plays.
 - **Built for long streams**: adaptive bitrate when your upload struggles, and cameras, mics and captures that recover by themselves.
 - In **English and Spanish**.
 

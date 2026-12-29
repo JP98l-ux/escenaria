@@ -57,7 +57,7 @@ impl Recorder {
         std::fs::create_dir_all(dir).with_context(|| trf!("No se pudo crear la carpeta {dir}", "Could not create the folder {dir}"))?;
         let dir_path = Path::new(dir);
         check_free_space(dir_path)?;
-        let path = unique_path(dir_path, "mp4");
+        let path = unique_path(dir_path, "Escenaria", "mp4");
         let file = File::create(&path).with_context(|| trf!("No se pudo crear {}", "Could not create {}", path.display()))?;
         let writer = BufWriter::with_capacity(1 << 20, file);
         let mut container = Mp4Writer::new(writer, &info)?;
@@ -175,7 +175,7 @@ impl Recorder {
 
 /// Lo que va al MP4: el vídeo de la pista principal, la cabecera AAC (la misma
 /// para las dos mezclas) y el audio de `music::RECORDED_AUDIO`.
-fn records(pkt: &MediaPacket) -> bool {
+pub(super) fn records(pkt: &MediaPacket) -> bool {
     match pkt.kind {
         PacketKind::Script => false,
         PacketKind::Video => pkt.track == 0,
@@ -189,11 +189,14 @@ fn records(pkt: &MediaPacket) -> bool {
 const MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const SPACE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Sin poder consultar el espacio libre se sigue grabando.
+/// GB libres si quedan menos de `MIN_FREE_BYTES`. Sin poder consultarlo se
+/// sigue grabando.
+fn free_gb_if_low(dir: &Path) -> Option<f64> {
+    platform::host::free_disk_space(dir).filter(|free| *free < MIN_FREE_BYTES).map(|free| free as f64 / 1e9)
+}
+
 fn check_free_space(dir: &Path) -> std::io::Result<()> {
-    let Some(free) = platform::host::free_disk_space(dir) else { return Ok(()) };
-    if free < MIN_FREE_BYTES {
-        let gb = free as f64 / 1e9;
+    if let Some(gb) = free_gb_if_low(dir) {
         return Err(std::io::Error::other(trf!(
             "Queda poco espacio en el disco ({gb:.1} GB): grabación cerrada",
             "Low disk space ({gb:.1} GB): recording closed"
@@ -202,12 +205,12 @@ fn check_free_space(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn unique_path(dir: &Path, ext: &str) -> PathBuf {
+fn unique_path(dir: &Path, prefix: &str, ext: &str) -> PathBuf {
     let stamp = local_timestamp();
-    let mut path = dir.join(format!("Escenaria {stamp}.{ext}"));
+    let mut path = dir.join(format!("{prefix} {stamp}.{ext}"));
     let mut n = 2;
     while path.exists() {
-        path = dir.join(format!("Escenaria {stamp} ({n}).{ext}"));
+        path = dir.join(format!("{prefix} {stamp} ({n}).{ext}"));
         n += 1;
     }
     path
@@ -318,7 +321,9 @@ const CHECKPOINT_SMALL: u64 = 256 * 1024;
 
 // ---------- MP4 ----------
 
+mod clip;
 mod index;
+pub use clip::{Clip, save_clip};
 use index::{Boxes, Runs, Table};
 
 #[derive(Default)]

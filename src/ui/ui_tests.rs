@@ -50,6 +50,60 @@ fn open_shell(cx: &mut TestAppContext, config: Config) -> (AnyWindowHandle, Enti
 }
 
 #[gpui_kit::test]
+fn clips_settings_show_and_flag_a_bad_shortcut(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    let draw = |cx: &mut TestAppContext| cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+    cx.update_window(handle, |_, window, cx| main.update(cx, |m, cx| settings::open_tab(m, 4, window, cx))).unwrap();
+    draw(cx);
+    main.update(cx, |m, cx| {
+        assert!(!m.config.clips.enabled, "desactivados de serie");
+        m.config.clips.enabled = true;
+        m.config.clips.hotkey = "S".into();
+        m.clips_changed(cx);
+        assert!(m.clip_hotkey_problem().is_some());
+    });
+    draw(cx);
+    main.update(cx, |m, cx| {
+        m.config.clips.hotkey = "Ctrl+Shift+F9".into();
+        m.clips_changed(cx);
+        assert!(m.clip_hotkey_problem().is_none());
+        // Sin emitir ni grabar no hay nada que guardar: sólo avisa.
+        m.save_clip(cx);
+    });
+    cx.run_until_parked();
+    draw(cx);
+    main.update(cx, |m, _| m.engine.shutdown());
+}
+
+#[gpui_kit::test]
+fn chosen_apps_get_their_own_mixer_channel(cx: &mut TestAppContext) {
+    let mut config = test_config();
+    config.audio.system_apps_only = true;
+    config.audio.add_app("Juego.exe");
+    let (handle, shell) = open_shell(cx, config);
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    let app_bars = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+        shell.read_with(cx, |shell, _| shell.meter_slots()[super::meters::app_bar(0)..].iter().flatten().count())
+    };
+    assert_eq!(app_bars(cx), 2);
+    main.update(cx, |m, cx| m.add_audio_app("Discord.exe", cx));
+    assert_eq!(app_bars(cx), 4);
+    // Ajustes → Audio con la lista de programas se pinta sin problemas.
+    cx.update_window(handle, |_, window, cx| {
+        main.update(cx, |m, cx| settings::open_tab(m, 3, window, cx));
+        frame(window, cx);
+    })
+    .unwrap();
+    main.update(cx, |m, cx| {
+        m.remove_audio_app("Juego.exe", cx);
+        m.remove_audio_app("Discord.exe", cx);
+    });
+    assert_eq!(app_bars(cx), 0, "los niveles de los programas quitados dejan de pintarse");
+    main.update(cx, |m, _| m.engine.shutdown());
+}
+
+#[gpui_kit::test]
 fn quit_can_be_cancelled_during_a_stream_and_recording(cx: &mut TestAppContext) {
     let mut config = test_config();
     config.output.record_dir = Config::path().parent().unwrap().to_string_lossy().into_owned();
@@ -320,7 +374,9 @@ fn meter_levels_are_painted_over_their_tracks(cx: &mut TestAppContext) {
     let (handle, shell) = open_shell(cx, test_config());
     let main = shell.read_with(cx, |shell, _| shell.main().clone());
     let slots = shell.read_with(cx, |shell, _| shell.meter_slots());
-    let tracks: Vec<_> = slots.iter().map(|slot| slot.expect("cada barra anota su posición").0).collect();
+    let (fixed, apps) = slots.split_at(super::meters::app_bar(0));
+    assert!(apps.iter().all(Option::is_none), "sin programas elegidos no hay más barras");
+    let tracks: Vec<_> = fixed.iter().map(|slot| slot.expect("cada barra anota su posición").0).collect();
     for track in &tracks {
         assert_eq!(f32::from(track.size.height), 4., "{track:?}");
         assert!(f32::from(track.size.width) > 100., "{track:?}");
@@ -335,7 +391,7 @@ fn meter_levels_are_painted_over_their_tracks(cx: &mut TestAppContext) {
     let meters = shell.read_with(cx, |shell, _| shell.dock_meters());
     let before = shell.read_with(cx, |shell, cx| shell.dock_renders(cx));
     meters.update(cx, |m, cx| {
-        m.db = [-6., -3., -30., -12., 0., -60.];
+        m.db[..6].copy_from_slice(&[-6., -3., -30., -12., 0., -60.]);
         cx.notify();
     });
     cx.update_window(handle, |_, window, cx| {

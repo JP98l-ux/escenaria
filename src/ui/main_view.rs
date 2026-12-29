@@ -3,6 +3,8 @@
 //! El preview vive en su propia vista: sólo ella se repinta a 30/60 fps; el
 //! resto de la ventana queda cacheado y no consume CPU mientras no cambie.
 
+mod app_audio;
+mod clips;
 mod macro_keys;
 pub use macro_keys::MacroLearning;
 
@@ -159,6 +161,11 @@ pub struct MainView {
     pub(super) enumerating_devices: bool,
     mic_slider: Entity<SliderState>,
     system_slider: Entity<SliderState>,
+    /// Volumen de cada programa que se capta por separado.
+    app_sliders: Vec<app_audio::AppSlider>,
+    clip_hotkey: clips::ClipHotkey,
+    /// Hay un `Engine::sync_clips` en marcha en segundo plano.
+    syncing_clips: bool,
     history: History,
     /// Pantallas conectadas en la última comprobación (`sync_displays`).
     displays_seen: Vec<u32>,
@@ -299,6 +306,9 @@ impl MainView {
             enumerating_devices: false,
             mic_slider,
             system_slider,
+            app_sliders: Vec::new(),
+            clip_hotkey: Default::default(),
+            syncing_clips: false,
             history,
             displays_seen: Vec::new(),
             clipboard: None,
@@ -327,6 +337,7 @@ impl MainView {
         };
         this.engine.set_preview_canvases(this.shown_canvases());
         this.apply_mouse_buttons(cx);
+        this.sync_app_sliders(cx);
         this
     }
 
@@ -356,11 +367,13 @@ impl MainView {
         let live = stats.streaming || stats.recording || self.stats.streaming || self.stats.recording;
         let changed = stats.streaming != self.stats.streaming
             || stats.recording != self.stats.recording
+            || stats.clip_secs.is_some() != self.stats.clip_secs.is_some()
             || stats.frames_failed != self.stats.frames_failed
             || mics != self.mics
             || default_mic != self.default_mic
             || running != self.running_countdowns;
         self.stats = stats;
+        self.sync_clips(cx);
         self.mics = mics;
         self.default_mic = default_mic;
         self.running_countdowns = running;
@@ -786,6 +799,7 @@ impl MainView {
 
     pub fn audio_changed(&mut self, cx: &mut Context<Self>) {
         self.engine.apply_audio(&self.config.audio);
+        self.sync_app_sliders(cx);
         self.dirty = true;
         cx.notify();
     }
@@ -910,6 +924,7 @@ impl MainView {
                 self.config.audio.music_split = !self.config.audio.music_split;
                 self.audio_changed(cx);
             }
+            BindingAction::SaveClip => self.save_clip(cx),
             BindingAction::ToggleCountdowns => self.toggle_countdowns(cx),
             BindingAction::ClearChatHighlight => {
                 if self.chat_highlight.is_some() {
@@ -1783,7 +1798,7 @@ impl Shell {
 
     /// Dónde se pintan las barras de los vúmetros.
     #[cfg(test)]
-    pub fn meter_slots(&self) -> [Option<(Bounds<Pixels>, Bounds<Pixels>)>; 6] {
+    pub fn meter_slots(&self) -> [Option<(Bounds<Pixels>, Bounds<Pixels>)>; meters::BARS] {
         *self.meter_slots.borrow()
     }
 
@@ -1891,12 +1906,7 @@ impl Render for Shell {
                     .child({
                         let slots = self.meter_slots.clone();
                         let db = self.meters.read(cx).db;
-                        let audio = &main.read(cx).config.audio;
-                        let active = [
-                            audio.mic_enabled && !audio.mic_muted,
-                            audio.system_enabled && !audio.system_muted,
-                            true,
-                        ];
+                        let active = app_audio::active_meters(&main.read(cx).config.audio);
                         let gray = cx.theme().border;
                         canvas(
                             |_, _, _| {},
@@ -2750,7 +2760,7 @@ impl Hold {
 /// modos). Así los vúmetros (~60 Hz) no reconstruyen el panel: GPUI repinta
 /// una vista cacheada si cambia cualquiera de sus descendientes, y entonces
 /// rehace también todas las que contiene.
-type MeterSlots = Rc<std::cell::RefCell<[Option<(Bounds<Pixels>, Bounds<Pixels>)>; 6]>>;
+type MeterSlots = Rc<std::cell::RefCell<[Option<(Bounds<Pixels>, Bounds<Pixels>)>; meters::BARS]>>;
 
 /// Barra de estado: vista cacheada propia, que se repinta cada segundo (CPU,
 /// memoria, fps) sin reconstruir el resto de la ventana.
@@ -3611,12 +3621,12 @@ impl Dock {
             .child(channel(
                 "mute-system",
                 tr("Audio del sistema", "System audio"),
-                // No hay dispositivo que elegir: se captura la mezcla de todo el equipo.
+                // No hay dispositivo que elegir: todo el equipo o los programas de Ajustes.
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .truncate()
-                    .child(tr("Todo lo que suena en el equipo (excepto Escenaria)", "Everything playing on the computer (except Escenaria)"))
+                    .child(app_audio::capture_summary(audio))
                     .into_any_element(),
                 audio.system_enabled,
                 audio.system_muted,
@@ -3629,6 +3639,7 @@ impl Dock {
                 |m| m.config.audio.system_muted = !m.config.audio.system_muted,
                 |m| m.config.audio.system_enabled = true,
             ))
+            .child(self.app_channels(m, cx))
             .child(div().h(px(1.)).mx_3().bg(theme.border))
             .child(
                 v_flex()
@@ -3915,6 +3926,7 @@ impl Dock {
                 body.child(div().w_full().debug_selector(|| "resync-stream".into()).child(resync))
             })
             .child(record)
+            .children(self.clip_button(m))
             .child(div().w_full().debug_selector(|| "transition".into()).child(transition_menu))
             .child(div().flex_1())
             .child(div().w_full().text_center().text_xs().text_color(theme.muted_foreground).child(summary))
@@ -4237,7 +4249,13 @@ impl Render for Dock {
 /// Pinta el nivel de cada vúmetro sobre su pista (ver `MeterSlots`), igual que
 /// lo haría el panel: la escala de color hasta el nivel si el canal está
 /// activo y una barra gris si no. `active`: micro, sistema y máster.
-fn paint_meter_levels(window: &mut Window, slots: &[Option<(Bounds<Pixels>, Bounds<Pixels>)>; 6], db: [f32; 6], active: [bool; 3], gray: Hsla) {
+fn paint_meter_levels(
+    window: &mut Window,
+    slots: &[Option<(Bounds<Pixels>, Bounds<Pixels>)>; meters::BARS],
+    db: [f32; meters::BARS],
+    active: [bool; meters::BARS / 2],
+    gray: Hsla,
+) {
     // `rounded_full`: radio de la mitad del lado menor.
     let quad = |bounds: Bounds<Pixels>, background: Background, left: bool, right: bool| {
         let r = bounds.size.width.min(bounds.size.height) / 2.;

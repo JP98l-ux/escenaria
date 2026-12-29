@@ -1,5 +1,7 @@
 //! Ventana de ajustes: destinos de emisión, codificador, vídeo, audio y grabación.
 
+mod apps;
+mod clips;
 mod macro_keys;
 mod music;
 mod noise;
@@ -40,6 +42,9 @@ pub struct SettingsView {
     bitrate: Entity<InputState>,
     vertical_bitrate: Entity<InputState>,
     record_dir: Entity<InputState>,
+    clip_hotkey: Entity<InputState>,
+    /// Programas con audio abierto, para elegir cuáles se captan.
+    sounding_apps: Vec<String>,
     /// Cliente OAuth de YouTube: Client ID y secreto.
     youtube_client: [Entity<InputState>; 2],
     /// Idioma de los textos de ejemplo de los campos (se puede cambiar con Ajustes abierto).
@@ -123,6 +128,7 @@ fn tabs() -> [&'static str; 6] {
     ]
 }
 const TAB_COUNT: usize = 6;
+const AUDIO_TAB: usize = 3;
 const BODY_HEIGHT: f32 = 470.;
 
 impl SettingsView {
@@ -226,8 +232,13 @@ impl SettingsView {
             state
         });
         let relay = cx.new(|cx| super::relay::RelayPanel::new(main.clone(), config.relay.clone(), window, cx));
+        Self::watch_audio_apps(cx);
+        let (clip_hotkey, sub) = Self::clip_hotkey_input(config, window, cx);
+        subs.push(sub);
         let mut this = Self {
             main,
+            clip_hotkey,
+            sounding_apps: Vec::new(),
             tab: 0,
             dests: Vec::new(),
             bitrate,
@@ -1040,6 +1051,7 @@ impl SettingsView {
                 })),
                 cx,
             ))
+            .child(self.app_fields(&audio, cx))
             .when(crate::engine::music::SUPPORTED, |el| el.child(music::music_fields(main, &audio, cx)))
     }
 
@@ -1160,6 +1172,7 @@ impl SettingsView {
                     .text_color(app.theme().muted_foreground)
                     .child(summary),
             )
+            .child(self.clip_section(m, app))
     }
 
     fn mouse_tab(&self, cx: &mut Context<Self>) -> Div {
@@ -1313,6 +1326,7 @@ fn mouse_actions(scenes: &[(u64, String)]) -> Vec<(String, BindingAction)> {
             BindingAction::ToggleCountdowns,
         ),
         (tr("Quitar el mensaje destacado del chat", "Clear the highlighted chat message").into(), BindingAction::ClearChatHighlight),
+        (tr("Guardar clip de los últimos segundos", "Save a clip of the last seconds").into(), BindingAction::SaveClip),
     ]);
     out
 }
@@ -1339,7 +1353,7 @@ impl Render for SettingsView {
             0 => self.stream_tab(cx),
             1 => self.output_tab(cx),
             2 => self.video_tab(cx),
-            3 => self.audio_tab(cx),
+            AUDIO_TAB => self.audio_tab(cx),
             4 => self.record_tab(cx),
             _ => self.mouse_tab(cx),
         };

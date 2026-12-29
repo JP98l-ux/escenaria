@@ -39,7 +39,10 @@ mod render;
 pub use render::AudioOutput;
 #[path = "wasapi_process.rs"]
 mod process;
-pub use process::{ProcessAudio, find_app, is_running_elsewhere};
+pub use process::{AppProcess, ProcessAudio, find_app, find_apps, is_running_elsewhere};
+#[path = "wasapi_sessions.rs"]
+mod sessions;
+pub use sessions::apps_with_audio;
 
 /// `f32` estéreo intercalado a `rate` Hz: el formato del motor (WASAPI convierte).
 fn float_format(rate: u32) -> WAVEFORMATEX {

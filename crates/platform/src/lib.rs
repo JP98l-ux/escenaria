@@ -17,7 +17,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod windows;
-pub use windows::{aac, av, camera, cg, ci, cm, cv, d3d11, dpapi, draw, input, mf, process, screen, wasapi, web};
+pub use windows::{aac, av, camera, cg, ci, cm, cv, d3d11, dpapi, draw, hotkey, input, mf, process, screen, wasapi, web};
 
 pub mod host;
 pub mod keyboard;

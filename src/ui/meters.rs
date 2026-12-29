@@ -15,9 +15,20 @@
 
 use super::palette;
 use arrayvec::ArrayVec;
+use crate::config::MAX_AUDIO_APPS;
 use crate::engine::Engine;
 use gpui_kit::*;
 use std::time::{Duration, Instant};
+
+/// Barras L/R fijas: micro, sistema y máster.
+const MAIN_BARS: usize = 6;
+/// Todas: detrás van las de los programas que se captan por separado.
+pub const BARS: usize = MAIN_BARS + 2 * MAX_AUDIO_APPS;
+
+/// Primera barra (la L) del programa `ix` de `Levels::apps`.
+pub const fn app_bar(ix: usize) -> usize {
+    MAIN_BARS + 2 * ix
+}
 
 /// Suelo de los medidores (dB FS).
 pub const FLOOR_DB: f32 = -60.;
@@ -115,16 +126,17 @@ fn next_due(last: Instant, last_preview: Option<Instant>, interval: Duration, no
 
 pub struct Meters {
     engine: Engine,
-    /// Nivel mostrado (dB): micro L/R, sistema L/R, máster L/R.
-    pub db: [f32; 6],
+    /// Nivel mostrado (dB): micro L/R, sistema L/R, máster L/R y los programas.
+    pub db: [f32; BARS],
+    pub apps_live: [bool; MAX_AUDIO_APPS],
     pub mic_live: bool,
     pub system_live: bool,
     /// El micrófono llega recortado del dispositivo.
     pub mic_clipping: bool,
     /// Pico retenido de cada barra (dB).
-    held: [f32; 6],
+    held: [f32; BARS],
     /// Niveles del último repintado.
-    drawn: [f32; 6],
+    drawn: [f32; BARS],
     last: Instant,
     /// Último frame del preview (marca el ritmo mientras llegan).
     last_preview: Option<Instant>,
@@ -155,12 +167,13 @@ impl Meters {
         .detach();
         Self {
             engine,
-            db: [FLOOR_DB; 6],
+            db: [FLOOR_DB; BARS],
+            apps_live: [false; MAX_AUDIO_APPS],
             mic_live: false,
             system_live: false,
             mic_clipping: false,
-            held: [FLOOR_DB; 6],
-            drawn: [FLOOR_DB; 6],
+            held: [FLOOR_DB; BARS],
+            drawn: [FLOOR_DB; BARS],
             last: Instant::now(),
             last_preview: None,
         }
@@ -189,11 +202,15 @@ impl Meters {
         let dt = now.saturating_duration_since(self.last).as_secs_f32().min(0.1);
         self.last = now;
         let raw = self.engine.levels();
-        let peaks = [raw.mic.0, raw.mic.1, raw.system.0, raw.system.1, raw.master.0, raw.master.1];
+        let peaks = [raw.mic, raw.system, raw.master].into_iter().chain(raw.apps.iter().map(|app| app.peak));
+        let peaks = peaks.flat_map(|(left, right)| [left, right]);
+        let apps_live = raw.apps.map(|app| app.live);
         let mut changed = self.mic_live != raw.mic_live
+            || self.apps_live != apps_live
             || self.system_live != raw.system_live
             || self.mic_clipping != raw.mic_clipping;
         self.mic_live = raw.mic_live;
+        self.apps_live = apps_live;
         self.system_live = raw.system_live;
         self.mic_clipping = raw.mic_clipping;
         for ((shown, held), peak) in self.db.iter_mut().zip(&mut self.held).zip(peaks) {

@@ -71,6 +71,19 @@ Turn it on in **Settings → Video** (1080×1920, 720×1280 or 4:5). It has its 
 
 `Ctrl+Shift+R` records to MP4 or FLV. By default the recording has its own hardware encode, with higher quality than the stream; choose **Same as stream** in the recording settings to reuse the stream's video with no second encode. The MP4 is finalized every few minutes, so a crash or power cut keeps everything up to that point. Recording stops cleanly if less than 2 GB of disk space is left.
 
+### Clips
+
+Turn on **Settings → Recording → Clips** to save the last 30, 60 or 120 seconds as an MP4 in the recordings folder. Use the **Save clip** button, a global shortcut (`Ctrl+Shift+F9` by default), a mouse button or a macro key. Off by default.
+
+- **While streaming or recording** (recommended): reuses the video already encoded, so it only costs memory. The exception is streaming only through Twitch Enhanced Broadcasting, which needs one more encoder.
+- **Always**: also works when you're not live, but keeps a video encoder running all the time (more GPU use, and battery on a laptop).
+
+Memory depends on the bitrate and length: about 46 MB for 60 seconds at 6,000 kbps, and never more than 512 MB (very high bitrates give a shorter clip). The settings show the estimate for yours. A clip starts at a keyframe, so it can be a couple of seconds longer. The buffer starts over when it moves to another encoder, for example when you start or stop streaming or recording.
+
+## Audio from chosen apps
+
+**Settings → Audio → What to capture → Only the apps I choose** captures up to 6 apps instead of everything your PC plays. An app shows up in the list once it has opened audio. Each one gets its own volume, mute and meter in the mixer, and is picked up again if you close and reopen it; while it's closed, nothing else is captured in its place. An app opened by another one in the list (a game opened by Steam) already sounds through that one, so it isn't captured twice and follows its volume.
+
 ## Staying live
 
 - **Adaptive bitrate**: if your upload can't keep up, the bitrate drops until the network recovers, then climbs back. A single slow destination drops frames without hurting the others.

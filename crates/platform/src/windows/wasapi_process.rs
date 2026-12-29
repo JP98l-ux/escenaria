@@ -41,6 +41,62 @@ pub fn find_app(exe: &str) -> Option<u32> {
     root_process(&processes, exe)
 }
 
+/// Dónde está un programa de los que se captan a la vez.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppProcess {
+    Closed,
+    /// Su proceso raíz.
+    Open(u32),
+    /// Lo abrió otro programa de la lista (Steam a un juego, por ejemplo): la
+    /// captura del otro ya lo incluye y captarlo aparte lo duplicaría.
+    Inside,
+}
+
+/// Busca varios programas con una sola lista de procesos. Cada uno lleva el
+/// proceso que ya se captaba: si sigue abierto se conserva, aunque haya otra
+/// copia del programa. `None` si no se pudo leer la lista.
+pub fn find_apps(apps: &[(&str, Option<u32>)]) -> Option<Vec<AppProcess>> {
+    let processes = processes().map_err(|e| log::warn!("No se pudo listar los procesos: {e}")).ok()?;
+    Some(locate_apps(&processes, apps))
+}
+
+fn locate_apps(processes: &[ProcessEntry], apps: &[(&str, Option<u32>)]) -> Vec<AppProcess> {
+    let is_open = |pid: u32, exe: &str| processes.iter().any(|(p, _, name)| *p == pid && name.eq_ignore_ascii_case(exe));
+    let pids: Vec<Option<u32>> = apps
+        .iter()
+        .map(|(exe, current)| current.filter(|pid| is_open(*pid, exe)).or_else(|| root_process(processes, exe)))
+        .collect();
+    pids.iter()
+        .map(|pid| match pid {
+            None => AppProcess::Closed,
+            Some(pid) if ancestors(processes, *pid).any(|parent| pids.contains(&Some(parent))) => AppProcess::Inside,
+            Some(pid) => AppProcess::Open(*pid),
+        })
+        .collect()
+}
+
+/// Tope al subir por el árbol: Windows reutiliza los pid y un padre ya cerrado
+/// puede formar un ciclo.
+const MAX_TREE_DEPTH: usize = 32;
+
+/// Procesos por encima de `pid`, del más cercano al más lejano (sin él mismo).
+fn ancestors(processes: &[ProcessEntry], pid: u32) -> impl Iterator<Item = u32> {
+    let parent = |pid: u32| processes.iter().find(|(p, ..)| *p == pid).map(|(_, parent, _)| *parent);
+    std::iter::successors(parent(pid), move |pid| parent(*pid)).take(MAX_TREE_DEPTH).take_while(move |parent| *parent != pid)
+}
+
+/// Motor web compartido: su audio es del programa que lo abrió (WhatsApp, Teams…).
+const WEBVIEW_EXE: &str = "msedgewebview2.exe";
+
+/// El programa al que pertenece `pid`, con su proceso.
+pub(super) fn app_of(processes: &[ProcessEntry], pid: u32) -> Option<(u32, &str)> {
+    let entry = |pid: u32| processes.iter().find(|(p, ..)| *p == pid).map(|(pid, _, name)| (*pid, name.as_str()));
+    std::iter::once(pid)
+        .chain(ancestors(processes, pid))
+        .filter_map(entry)
+        .find(|(_, name)| !name.eq_ignore_ascii_case(WEBVIEW_EXE))
+}
+
 /// Hay otro proceso con el mismo ejecutable que éste.
 pub fn is_running_elsewhere() -> Result<bool, String> {
     let own_pid = std::process::id();
@@ -55,7 +111,7 @@ fn has_twin(processes: &[ProcessEntry], own_pid: u32, own_exe: &str) -> bool {
 }
 
 /// (pid, pid del padre, nombre del ejecutable).
-type ProcessEntry = (u32, u32, String);
+pub(super) type ProcessEntry = (u32, u32, String);
 
 fn root_process(processes: &[ProcessEntry], exe: &str) -> Option<u32> {
     let matches = |name: &str| name.eq_ignore_ascii_case(exe);
@@ -67,7 +123,7 @@ fn root_process(processes: &[ProcessEntry], exe: &str) -> Option<u32> {
         .min()
 }
 
-fn processes() -> windows::core::Result<Vec<ProcessEntry>> {
+pub(super) fn processes() -> windows::core::Result<Vec<ProcessEntry>> {
     // SAFETY: instantánea de procesos; el handle se cierra antes de salir.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)? };
     let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
@@ -178,6 +234,37 @@ mod tests {
     fn a_child_whose_parent_died_counts_as_a_root() {
         let list = [entry(1300, 1200, "Spotify.exe"), entry(1400, 1300, "Spotify.exe")];
         assert_eq!(root_process(&list, "Spotify.exe"), Some(1300));
+    }
+
+    #[test]
+    fn apps_are_located_once_and_keep_their_process() {
+        let list = [
+            entry(100, 1, "steam.exe"),
+            entry(110, 100, "Juego.exe"),
+            entry(200, 1, "Discord.exe"),
+            entry(150, 1, "Discord.exe"),
+        ];
+        let locate = |apps: &[(&str, Option<u32>)]| locate_apps(&list, apps);
+        assert_eq!(locate(&[("Juego.exe", None)]), [AppProcess::Open(110)]);
+        // Con Steam en la lista, el juego ya suena en su captura.
+        assert_eq!(locate(&[("Juego.exe", None), ("Steam.exe", None)]), [AppProcess::Inside, AppProcess::Open(100)]);
+        // Otra copia del programa no cambia la que se capta; si se cierra, sí.
+        assert_eq!(locate(&[("Discord.exe", Some(200))]), [AppProcess::Open(200)]);
+        assert_eq!(locate(&[("Discord.exe", Some(999))]), [AppProcess::Open(150)]);
+        assert_eq!(locate(&[("Otro.exe", Some(200))]), [AppProcess::Closed]);
+    }
+
+    #[test]
+    fn a_reused_parent_pid_does_not_loop() {
+        let list = [entry(10, 20, "a.exe"), entry(20, 10, "b.exe")];
+        assert_eq!(locate_apps(&list, &[("a.exe", None)]), [AppProcess::Open(10)]);
+    }
+
+    #[test]
+    fn web_audio_belongs_to_the_app_that_hosts_it() {
+        let list = [entry(10, 1, "WhatsApp.exe"), entry(11, 10, "msedgewebview2.exe"), entry(12, 11, "msedgewebview2.exe")];
+        assert_eq!(app_of(&list, 12), Some((10, "WhatsApp.exe")));
+        assert_eq!(app_of(&list, 99), None);
     }
 
     #[test]

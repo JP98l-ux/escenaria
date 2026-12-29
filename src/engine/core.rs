@@ -5,7 +5,7 @@
 //! su codificador y su reparto a destinos; el audio se codifica una sola vez y
 //! va a todos (salvo a los que lo piden a otra frecuencia).
 
-use super::audio::{Mixer, SAMPLE_RATE};
+use super::audio::{AppLevel, Mixer, SAMPLE_RATE};
 use super::capture::{CaptureKey, FrameSlot};
 use super::compositor::{Compositor, GpuResources, Target};
 use super::enhanced::{EnhancedState, Interleaver};
@@ -14,10 +14,13 @@ use super::gpu::{EncoderStatus, GpuSampler, GpuStats, Renderer};
 use super::media::VideoControl;
 use super::output::{BroadcastOptions, Broadcaster, DestState, Headers, OutputWorkers, QueueSample};
 use super::recorder::Recorder;
+use super::replay::ReplayBuffer;
 use super::sys::PixelBuffer;
+use super::system_plan::Plan;
 use super::video_encoder::{FrameTick, KeyframeNeed, KeyframeRequester, VideoEncoder, VideoEncoderConfig};
 use crate::config::{
-    AudioSettings, Canvas, Config, CountdownState, Destination, EncoderKind, H264Profile, RateControl, Scene, Source,
+    AppAudio, AudioSettings, Canvas, Config, CountdownState, Destination, EncoderKind, H264Profile, MAX_AUDIO_APPS,
+    RateControl, Scene, Source,
     SourceKind, TransitionKind, TransitionSettings, VideoSettings,
 };
 use crate::i18n::tr;
@@ -30,6 +33,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+mod clips;
 mod enhanced_session;
 
 #[cfg(test)]
@@ -42,6 +46,8 @@ struct Hub {
     headers: Mutex<Headers>,
     broadcaster: RwLock<Option<Broadcaster>>,
     recorder: RwLock<Option<Recorder>>,
+    /// Últimos segundos para guardar un clip (ver `clips`).
+    replay: RwLock<Option<Arc<ReplayBuffer>>>,
 }
 
 impl Hub {
@@ -72,10 +78,13 @@ impl Hub {
         if let Some(r) = self.recorder.read().as_ref() {
             r.push(pkt);
         }
+        if let Some(r) = self.replay.read().as_ref() {
+            r.push(pkt);
+        }
     }
 
     fn idle(&self) -> bool {
-        self.broadcaster.read().is_none() && self.recorder.read().is_none()
+        self.broadcaster.read().is_none() && self.recorder.read().is_none() && self.replay.read().is_none()
     }
 
     /// Tras instalar un reparto o una grabación con una copia de las cabeceras:
@@ -89,6 +98,11 @@ impl Hub {
         }
         if let Some(r) = self.recorder.read().as_ref() {
             // La grabación conserva la primera cabecera de cada tipo e ignora las repetidas.
+            for pkt in headers.video.iter().chain(&headers.audio) {
+                r.push(pkt);
+            }
+        }
+        if let Some(r) = self.replay.read().as_ref() {
             for pkt in headers.video.iter().chain(&headers.audio) {
                 r.push(pkt);
             }
@@ -225,10 +239,21 @@ pub struct DestStats {
     pub total_frames: u64,
 }
 
+/// Pico de un programa que se capta por separado y si llega su audio.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AppPeak {
+    pub peak: (f32, f32),
+    pub live: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Levels {
     pub mic: (f32, f32),
+    /// Con programas elegidos, el más alto de ellos.
     pub system: (f32, f32),
+    /// Los programas elegidos, en el orden de la configuración (sin el de la
+    /// música separada, que no cuenta en `system`).
+    pub apps: [AppPeak; MAX_AUDIO_APPS],
     pub master: (f32, f32),
     pub mic_live: bool,
     pub system_live: bool,
@@ -261,6 +286,8 @@ pub struct Stats {
     pub bitrates: Vec<CanvasBitrate>,
     pub record_bytes: u64,
     pub record_error: Option<String>,
+    /// Segundos listos para guardar en un clip; `None` si no están en marcha.
+    pub clip_secs: Option<u32>,
     pub cpu_percent: f32,
     pub mem_mb: f32,
     pub gpu: GpuStats,
@@ -324,8 +351,8 @@ struct Inner {
     /// Dónde está el mensaje del chat en cada lienzo (ver `Compositor::chat_rect`).
     chat_rects: Mutex<[Option<(f32, f32, f32, f32)>; 2]>,
     mixer: Arc<Mixer>,
-    /// Qué programa de música se separa del audio del sistema (ver `music`).
-    music_split: Arc<super::music::MusicSplit>,
+    /// Qué se capta del audio del sistema y qué música se separa.
+    system_plan: Arc<super::system_plan::SystemPlan>,
     /// Serializa la creación y precalentamiento de codificadores fuera de `session.lock()`
     /// para que `Engine::stats()` en la UI nunca espere al codificador.
     pipeline_init: Mutex<()>,
@@ -344,6 +371,7 @@ struct Inner {
     /// Con qué compone el compositor (lo actualiza su hilo).
     renderer: Mutex<Renderer>,
     enhanced: enhanced_session::Shared,
+    clips: clips::Shared,
     /// Escucha del micrófono para ajustar los filtros (ver `monitor`).
     mic_monitor: Mutex<Option<super::monitor::Monitor>>,
 }
@@ -526,7 +554,7 @@ impl Engine {
             native_sizes: Mutex::new(HashMap::new()),
             chat_rects: Mutex::default(),
             mixer: Mixer::start(),
-            music_split: Arc::default(),
+            system_plan: Arc::default(),
             pipeline_init: Mutex::new(()),
             session: Mutex::new(None),
             render_session: Mutex::new(None),
@@ -542,6 +570,7 @@ impl Engine {
             gpu: Mutex::new(GpuSampler::default()),
             renderer: Mutex::new(Renderer::Pending),
             enhanced: enhanced_session::Shared::default(),
+            clips: clips::Shared::default(),
             mic_monitor: Mutex::new(None),
         });
         // El codificador puede tardar en aplicar un bitrate. El compositor sólo
@@ -652,6 +681,15 @@ impl Engine {
 
     /// Cambia resolución/fps. Se ignora el tamaño mientras hay una sesión activa.
     pub fn set_video(&self, video: &VideoSettings) {
+        {
+            let current = self.inner.video.lock();
+            let resized = (current.width, current.height, current.fps) != (video.width, video.height, video.fps);
+            drop(current);
+            // El búfer de clips no debe impedir el cambio: se rehace con el nuevo tamaño.
+            if resized {
+                self.release_idle_clips();
+            }
+        }
         let live = self.inner.session.lock().is_some() || self.is_streaming() || self.is_recording();
         let mut current = self.inner.video.lock();
         let mut next = video.clone();
@@ -721,12 +759,7 @@ impl Engine {
         mixer.mic.set_voice_processing(audio.voice_processing);
         mixer.mic.set_noise_suppression(audio.noise_suppression);
         mixer.mic.set_noise_gate(audio.noise_gate, audio.noise_gate_threshold_db);
-        mixer.system.set_volume(audio.system_volume);
-        mixer.system.set_muted(audio.system_muted);
-        // La música sale del audio del sistema: su volumen y su silencio.
-        mixer.music.set_volume(audio.system_volume);
-        mixer.music.set_muted(audio.system_muted);
-        self.inner.music_split.set(audio.separated_music_app());
+        self.apply_system_plan(audio);
         let mut sessions = self.inner.audio_sessions.lock();
         // Micrófono
         let want_mic = audio.mic_enabled.then(|| audio.mic_device.clone());
@@ -750,9 +783,40 @@ impl Engine {
             mixer.system.clear();
             mixer.music.clear();
             if audio.system_enabled {
-                sessions.system = super::start_system_audio(mixer, &self.inner.music_split);
+                sessions.system = super::start_system_audio(mixer, &self.inner.system_plan);
             }
         }
+    }
+
+    /// Volúmenes del audio del sistema y qué programas se captan.
+    fn apply_system_plan(&self, audio: &AudioSettings) {
+        let mixer = &self.inner.mixer;
+        mixer.system.set_volume(audio.system_volume);
+        mixer.system.set_muted(audio.system_muted);
+        let music = audio.separated_music_app();
+        let is_music = |app: &&AppAudio| music.is_some_and(|m| m.eq_ignore_ascii_case(&app.exe));
+        let apps = audio.captured_apps();
+        // La música sale del audio del sistema: su volumen y su silencio, y
+        // también los suyos si está entre los programas elegidos.
+        let own = apps.and_then(|apps| apps.iter().find(is_music));
+        mixer.music.set_volume(audio.system_volume * own.map_or(1.0, |app| app.volume));
+        mixer.music.set_muted(audio.system_muted || own.is_some_and(|app| app.muted));
+        let levels: Vec<AppLevel> = apps
+            .into_iter()
+            .flatten()
+            .filter(|app| !is_music(app))
+            .map(|app| AppLevel {
+                exe: &app.exe,
+                volume: audio.system_volume * app.volume,
+                muted: audio.system_muted || app.muted,
+            })
+            .collect();
+        // Las entradas antes que el plan: la captura las busca al seguirlo.
+        mixer.apps.set(&levels);
+        self.inner.system_plan.set(Plan {
+            music: music.map(str::to_string),
+            apps: apps.map(|_| levels.iter().map(|level| level.exe.to_string()).collect()),
+        });
     }
 
     /// Reabre el micrófono y las cámaras cuando su dispositivo deja de ser el
@@ -1113,6 +1177,7 @@ impl Engine {
                 "No active destinations with a server and stream key. Set them up in Settings → Stream.",
             ));
         }
+        self.release_stale_clips(config);
         // Twitch con Enhanced Broadcasting va por su cuenta (su servidor lo da Twitch).
         let (enhanced, destinations): (Vec<_>, Vec<_>) =
             destinations.into_iter().partition(|d| d.uses_enhanced(config));
@@ -1211,6 +1276,7 @@ impl Engine {
         }
         super::rtmp::parse_url(&dest.server).map_err(|e| anyhow::anyhow!("{}: {e}", dest.name))?;
         let canvas = config.dest_canvas(dest);
+        self.release_stale_clips(config);
         let hub = self.ensure_pipeline(canvas, config)?;
         if let Err(e) = self.ensure_audio_rates(std::slice::from_ref(dest), config) {
             self.end_idle_pipelines();
@@ -1318,6 +1384,7 @@ impl Engine {
         if let Some(path) = self.inner.last_record_path.lock().clone().filter(|_| self.is_recording()) {
             return Ok(path);
         }
+        self.release_stale_clips(config);
         let (hub, info, requester) = self.ensure_recording_pipeline(config)?;
         let headers = hub.headers.lock().clone();
         let result = Recorder::start(
@@ -1365,14 +1432,23 @@ impl Engine {
     /// Picos de audio desde la última lectura (para los vúmetros).
     pub fn levels(&self) -> Levels {
         let mixer = &self.inner.mixer;
-        Levels {
+        let mut levels = Levels {
             mic: mixer.mic.take_peak(),
             system: mixer.system.take_peak(),
+            apps: Default::default(),
             master: mixer.take_master_peak(),
             mic_live: mixer.mic.is_live(),
             system_live: mixer.system.is_live(),
             mic_clipping: mixer.mic.clipping(),
-        }
+        };
+        mixer.apps.for_each_level(|ix, peak, live| {
+            levels.system = (levels.system.0.max(peak.0), levels.system.1.max(peak.1));
+            levels.system_live |= live;
+            if let Some(app) = levels.apps.get_mut(ix) {
+                *app = AppPeak { peak, live };
+            }
+        });
+        levels
     }
 
     pub fn stats(&self) -> Stats {
@@ -1442,6 +1518,7 @@ impl Engine {
             }
         }
         drop(session);
+        stats.clip_secs = self.clip_seconds();
         stats.record_error = inner.last_record_error.lock().lock().clone();
         let (cpu, mem) = inner.cpu.lock().sample();
         stats.cpu_percent = cpu;
@@ -1459,6 +1536,7 @@ impl Engine {
         self.stop_stream();
         self.stop_record();
         self.inner.running.store(false, Ordering::Relaxed);
+        self.stop_clips();
         self.inner.mixer.shutdown();
         self.inner.captures.lock().clear();
         *self.inner.capture_slots.lock() = Arc::default();
@@ -1878,13 +1956,15 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
         let live = session.as_ref().map_or(&[None, None], |s| &s.encoders);
         let started = session.as_ref().map(|s| s.started);
         let any_live = live.iter().any(Option::is_some);
-        let keep_display = any_live
+        // Un búfer de clips a la espera no impide que el equipo se suspenda.
+        let publishing = any_live && (inner.stream_started.lock().is_some() || inner.record_started.lock().is_some());
+        let keep_display = publishing
             && last_slots.iter().any(|(key, _)| matches!(key, CaptureKey::Display { .. } | CaptureKey::Window(_)));
-        if any_live != live_activity.is_some()
+        if publishing != live_activity.is_some()
             || live_activity.as_ref().is_some_and(|a: &LiveActivity| a.keeps_display != keep_display)
         {
             // La nueva antes de soltar la anterior: el sistema no ve un hueco.
-            let next = any_live.then(|| LiveActivity::start(keep_display));
+            let next = publishing.then(|| LiveActivity::start(keep_display));
             live_activity = next;
         }
         let now_ns = super::sys::now_ns();

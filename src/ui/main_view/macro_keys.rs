@@ -29,6 +29,7 @@ impl MainView {
     pub(in crate::ui) fn attach_macro_window(&mut self, window: AnyWindowHandle, cx: &mut Context<Self>) {
         self.macro_window = Some(window);
         self.apply_macro_keyboard(cx);
+        self.apply_clip_hotkey(cx);
     }
 
     /// Ajustes → General: la próxima tecla elige el teclado (`false` cancela).
